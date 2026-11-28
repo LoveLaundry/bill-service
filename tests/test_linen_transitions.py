@@ -7,11 +7,11 @@ the status the server writes.
 """
 from bill_service.models import LINEN_STATUSES, LinenCreate, LinenScanAction
 from bill_service.routers import linens
-from conftest import LAUNDRY_A, LAUNDRY_B, tenant_user
+from conftest import LAUNDRY_A, LAUNDRY_B, platform_user, tenant_user
 
 
 def ua():
-    return tenant_user("transitions-a", LAUNDRY_A, "ADMIN")
+    return platform_user("transitions-a", LAUNDRY_A)
 
 
 def staff():
@@ -19,7 +19,19 @@ def staff():
 
 
 def other_tenant():
-    return tenant_user("transitions-b", LAUNDRY_B, "ADMIN")
+    return platform_user("transitions-b", LAUNDRY_B)
+
+
+def hotel_user():
+    return {
+        "auth_id": "transitions-hotel",
+        "user_name": "transitions-hotel",
+        "role": "HOTEL_MANAGER",
+        "client_type": "HOTEL",
+        "hotel_id": "hotel-1",
+        "laundry_id": LAUNDRY_A,
+        "token_kind": "client",
+    }
 
 
 async def test_catalogue_covers_every_action_exactly_once():
@@ -102,6 +114,26 @@ async def test_catalogue_and_the_write_path_agree(mocked_db):
 async def test_read_capability_is_enough(mocked_db):
     """A staff member choosing a target state needs no write grant."""
     assert (await linens.list_transitions(staff())).groups
+
+
+async def test_catalogue_is_role_scoped(mocked_db):
+    """A hotel picker must not advertise laundry stages, and vice versa."""
+
+    def actions(result):
+        return [t.action for group in result.groups for t in group.transitions]
+
+    hotel_actions = actions(await linens.list_transitions(hotel_user()))
+    assert "linen_out" in hotel_actions
+    assert "collect" in hotel_actions
+    assert "mark_missing" in hotel_actions
+    assert "receive" not in hotel_actions
+    assert "start_wash" not in hotel_actions
+
+    laundry_actions = actions(await linens.list_transitions(staff()))
+    assert "receive" in laundry_actions
+    assert "mark_damaged" in laundry_actions
+    assert "linen_out" not in laundry_actions
+    assert "collect" not in laundry_actions
 
 
 async def test_catalogue_is_not_tenant_data(mocked_db):

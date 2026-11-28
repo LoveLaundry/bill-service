@@ -5,11 +5,11 @@ user looking at stale status after a scan.
 """
 from bill_service.models import LinenCreate, LinenScanAction, LinenUpdate
 from bill_service.routers import linens
-from conftest import LAUNDRY_A, LAUNDRY_B, tenant_user
+from conftest import LAUNDRY_A, LAUNDRY_B, platform_user, tenant_user
 
 
 def ua():
-    return tenant_user("clock-a", LAUNDRY_A, "ADMIN")
+    return platform_user("clock-a", LAUNDRY_A)
 
 
 def ub():

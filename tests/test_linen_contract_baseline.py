@@ -26,7 +26,7 @@ table must edit `test_every_action_lands_on_its_contracted_status` on purpose.
 from bill_service.models import LinenCreate, LinenEventModel, LinenScanAction, LinenUpdate
 from bill_service.routers import linens
 from fastapi import HTTPException
-from conftest import LAUNDRY_A, LAUNDRY_B, tenant_user
+from conftest import LAUNDRY_A, LAUNDRY_B, platform_user, tenant_user
 
 # Today's action -> status contract (routers/linens.py:383-394).
 ACTION_CONTRACT = {
@@ -65,7 +65,7 @@ EVENT_KEYS = {
 
 
 def ua():
-    return tenant_user("contract-a", LAUNDRY_A, "ADMIN")
+    return platform_user("contract-a", LAUNDRY_A)
 
 
 def ub():

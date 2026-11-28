@@ -11,11 +11,11 @@ from bill_service.database import main_db
 from bill_service.models import LinenCreate, LinenScanAction
 from bill_service.routers import linens
 from bill_service.services import linen_transition_policy
-from conftest import LAUNDRY_A, tenant_user
+from conftest import LAUNDRY_A, platform_user, tenant_user
 
 
 def ua():
-    return tenant_user("rules-a", LAUNDRY_A, "ADMIN")
+    return platform_user("rules-a", LAUNDRY_A)
 
 
 async def _linen(status="IN_STOCK"):

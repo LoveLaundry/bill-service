@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from bill_service.models import LinenScanAction
 from bill_service.routers import linens as lin
 
-from conftest import LAUNDRY_A, LAUNDRY_B, tenant_user
+from conftest import LAUNDRY_A, LAUNDRY_B, platform_user, tenant_user
 
 
 def _linen(laundry_id, linen_id, *, status="IN_STOCK", **extra):
@@ -91,7 +91,7 @@ async def test_old_tag_formats_are_rejected_everywhere(mocked_db):
     result = await lin.bulk_scan_linens(
         ["LL-7K4P92", "BSG-00001", "BSG-A0001XY"],
         "collect",
-        current_user=tenant_user(),
+        current_user=platform_user(),
     )
     assert result["total_processed"] == 0
     assert result["total_errors"] == 3
@@ -122,7 +122,7 @@ async def test_scan_cannot_reach_another_laundrys_piece(mocked_db):
         await lin.scan_linen(
             str(foreign["_id"]),
             LinenScanAction(action="collect"),
-            current_user=tenant_user(),
+            current_user=platform_user(),
         )
     assert getattr(err.value, "status_code", None) == 404
 
@@ -142,7 +142,7 @@ async def test_bulk_scan_reports_unknown_codes_without_losing_the_batch(mocked_d
         "collect",
         location="Van 1",
         user=None,
-        current_user=tenant_user(),
+        current_user=platform_user(),
     )
 
     assert result["total_processed"] == 1

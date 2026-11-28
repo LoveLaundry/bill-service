@@ -251,6 +251,17 @@ def tenant_user(auth_id="tester", laundry_id=LAUNDRY_A, role="ADMIN"):
     }
 
 
+def platform_user(auth_id="platform", laundry_id=LAUNDRY_A, role="PLATFORM_ADMIN"):
+    """Audited platform support session scoped to one laundry.
+
+    Scan tests that exercise both sides of the lifecycle need the override a
+    platform operator has; ordinary ADMIN sessions remain laundry-side.
+    """
+    user = tenant_user(auth_id, laundry_id, role)
+    user["platform_admin"] = True
+    return user
+
+
 async def stamp_laundry(mocked_db, laundry_id=LAUNDRY_A):
     """Attribute pre-tenancy fixture documents to one laundry (migration)."""
     for name in TENANT_COLLECTIONS:

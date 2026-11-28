@@ -21,7 +21,7 @@ from bill_service.routers import (
     reconciliation,
 )
 from bill_service.routers.bills import GATEPASS_SENSITIVE_FIELDS
-from conftest import LAUNDRY_A, LAUNDRY_B, tenant_user
+from conftest import LAUNDRY_A, LAUNDRY_B, platform_user, tenant_user
 
 USER_A = None
 USER_B = None
@@ -30,7 +30,7 @@ USER_B = None
 def ua():
     global USER_A
     if USER_A is None:
-        USER_A = tenant_user("reader-a", LAUNDRY_A, "ADMIN")
+        USER_A = platform_user("reader-a", LAUNDRY_A)
     return USER_A
 
 

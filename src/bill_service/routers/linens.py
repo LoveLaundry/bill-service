@@ -10,7 +10,12 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from ..auth_helper import get_current_user, require_capability
+from ..auth_helper import require_capability
+from ..scan_policy import (
+    allowed_scan_actions,
+    assert_scan_action_allowed,
+    require_linen_scan_access,
+)
 from ..tenancy import assert_same_laundry, owned_filter, resolve_laundry_id, scoped_query
 from ..crypto_helper import get_search_token
 from ..database.main_db import (
@@ -164,6 +169,9 @@ async def _log_audit(user_id: str, action: str, entity: str, entity_id: str, lau
 # so no client has to keep a third copy.
 ACTION_STATUS_MAP: dict = {
     "collect": "COLLECTED",
+    # Hotel-side outbound scan: same custody step and status as `collect`, but
+    # kept in the catalogue so scanners can submit the named action they show.
+    "linen_out": "COLLECTED",
     "receive": "AT_LAUNDRY",
     "start_wash": "WASHING",
     "complete_wash": "DRYING",
@@ -181,6 +189,7 @@ ACTION_STATUS_MAP: dict = {
 # a step in the cycle — see docs/linen-lifecycle-investigation.md §3.
 ACTION_CUSTODY: dict = {
     "collect": "hotel",
+    "linen_out": "hotel",
     "receive": "laundry",
     "start_wash": "laundry",
     "complete_wash": "laundry",
@@ -216,6 +225,7 @@ TERMINAL_ACTIONS = {"retire"}
 # Action labels are UI text but belong next to the action they describe.
 ACTION_LABELS: dict = {
     "collect": "Collect",
+    "linen_out": "Linen Out",
     "receive": "Receive",
     "start_wash": "Start Wash",
     "complete_wash": "Complete Wash",
@@ -251,6 +261,25 @@ def _transition_catalogue() -> list:
         LinenTransitionGroup(**group, transitions=by_custody[group["custody"]])
         for group in CUSTODY_GROUPS
     ]
+
+
+def _transition_catalogue_for(current_user: dict) -> list:
+    """Same vocabulary, filtered to the actions this side may actually submit."""
+
+    allowed = allowed_scan_actions(current_user)
+    groups = []
+    for group in _transition_catalogue():
+        transitions = [t for t in group.transitions if t.action in allowed]
+        if transitions:
+            groups.append(
+                LinenTransitionGroup(
+                    custody=group.custody,
+                    label=group.label,
+                    description=group.description,
+                    transitions=transitions,
+                )
+            )
+    return groups
 
 
 # ============================================================
@@ -400,7 +429,7 @@ async def get_live_clock(
 # document ID". Same reason `/live-clock` sits up here.
 @router.get("/transitions", response_model=LinenTransitionList)
 async def list_transitions(
-    current_user: dict = Depends(require_capability("linen:read")),
+    current_user: dict = Depends(require_linen_scan_access),
 ):
     """Scan actions grouped by which side performs them, plus tenant policy.
 
@@ -410,7 +439,7 @@ async def list_transitions(
     """
     policy = await load_transition_policy(current_user)
     return LinenTransitionList(
-        groups=_transition_catalogue(),
+        groups=_transition_catalogue_for(current_user),
         statuses=list(LINEN_STATUSES),
         transition_rules=policy["rules"],
         violation_mode=policy["violation_mode"],
@@ -685,12 +714,17 @@ async def delete_linen(
 async def scan_linen(
     doc_id: str,
     payload: LinenScanAction,
-    current_user: dict = Depends(require_capability("linen:scan")),
+    current_user: dict = Depends(require_linen_scan_access),
 ):
     oid = _parse_object_id(doc_id)
+    # Resolve the tenant owner first: a cross-laundry id must stay a 404
+    # regardless of which side scan action the caller submitted.
     laundry_id, doc = await _owned_linen(oid, current_user)
 
-    action = payload.action.lower()
+    # Side authorization and alias resolution happen before any state write:
+    # a hotel/shop client cannot drive laundry stages, and `linen_out` is
+    # journalled as its canonical `collect` action.
+    action = assert_scan_action_allowed(current_user, payload.action)
     now = datetime.now(timezone.utc)
     from_status = doc.get("status", "IN_STOCK")
 
@@ -756,6 +790,17 @@ async def scan_linen(
     return serialized
 
 
+@compat_router.post("/items/{doc_id}/scan")
+async def scan_linen_compat(
+    doc_id: str,
+    payload: LinenScanAction,
+    current_user: dict = Depends(require_linen_scan_access),
+):
+    """Scanner alias of `/linens/{doc_id}/scan`; no second lifecycle writer."""
+
+    return await scan_linen(doc_id, payload, current_user)
+
+
 # ============================================================
 #  BULK SCAN — process multiple linens quickly
 # ============================================================
@@ -765,9 +810,11 @@ async def bulk_scan_linens(
     action: str,
     location: Optional[str] = None,
     user: Optional[str] = None,
-    current_user: dict = Depends(require_capability("linen:scan")),
+    current_user: dict = Depends(require_linen_scan_access),
 ):
-    action_lower = action.lower()
+    # Same gate and alias resolution as the single scan: a batch must not be a
+    # way around the side check.
+    action_lower = assert_scan_action_allowed(current_user, action)
     to_status = ACTION_STATUS_MAP.get(action_lower)
     if not to_status:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
