@@ -23,6 +23,7 @@ from ..database.main_db import (
 )
 from ..repositories.main_repository import bump_version, enqueue_sync
 from ..services import idempotency
+from ..services import quotation_links
 from ..services import balance_engine as be
 from ..services.operations_context import source_filter
 from ..services.hotel_code import format_bill_number
@@ -352,6 +353,18 @@ async def create_bill(
     gp_quotation_id = payload.quotation_id or (
         gp_dec.get("quotation_id") if gp_doc else None
     )
+    # Resolve hotel identity from the same side-car link the platform tree uses.
+    # When a quotation is present its link is authoritative, so an explicit
+    # unlink hides an older stamped hotel id instead of resurrecting it.
+    if gp_quotation_id:
+        bill_hotel_id = await quotation_links.active_hotel_id_for_quotation(
+            gp_quotation_id, laundry_id
+        )
+    else:
+        bill_hotel_id = None
+    if not bill_hotel_id:
+        candidate = payload.hotel_id or (gp_dec.get("hotel_id") if gp_dec else None)
+        bill_hotel_id = (str(candidate).strip().lower() or None) if candidate else None
     price_map, quotation_client = await get_quotation_prices(gp_quotation_id, laundry_id) if gp_quotation_id else ({}, None)
     if quotation_client and not be.same_client(payload.client_name, quotation_client):
         raise HTTPException(
@@ -688,7 +701,11 @@ async def create_bill(
     outstanding_amount = 0.0 if payload.instant else grand_total
     doc = {
         "laundry_id": laundry_id,
-        "quotation_id": payload.quotation_id or "",
+        # Persist the effective quotation: a gate-pass quotation that supplied
+        # the prices must stay traceable on the bill even when the client did
+        # not repeat it in the POST body.
+        "quotation_id": gp_quotation_id or "",
+        "hotel_id": bill_hotel_id,
         "client_name": payload.client_name,
         "client_name_search": get_search_token(payload.client_name),
         "quotation_title": payload.quotation_title,
@@ -824,6 +841,26 @@ def _combine_name_filters(*tokens: Optional[str]) -> dict:
     return {}
 
 
+def _merge_match(query: dict, extra: dict) -> dict:
+    """Combine two Mongo filters without one top-level ``$or`` eating the other."""
+    if not extra:
+        return query
+    if not query:
+        return extra
+    if "$or" in query or "$or" in extra:
+        return {"$and": [query, extra]}
+    return {**query, **extra}
+
+
+async def _hotel_link_match(
+    hotel_id: str,
+    laundry_id: str,
+    client_name: Optional[str] = None,
+) -> dict:
+    """Match bills by hotel identity, linked quotation, or legacy client name."""
+    return await quotation_links.hotel_match(hotel_id, laundry_id, client_name)
+
+
 @router.get("", response_model=BillListResponse)
 async def list_bills(
     search: Optional[str] = Query(None),
@@ -837,6 +874,7 @@ async def list_bills(
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=5000),
     current_user: dict = Depends(require_capability("bill:read")),
+    hotel_id: Optional[str] = None,
 ):
     use_pipeline = gate_pass_date_from or gate_pass_date_to
 
@@ -844,7 +882,7 @@ async def list_bills(
         pipeline: list = []
 
         base_match: dict = {}
-        if client_name:
+        if client_name and not hotel_id:
             base_match["client_name_search"] = get_search_token(client_name)
         if quotation_id:
             base_match["quotation_id"] = quotation_id
@@ -858,6 +896,10 @@ async def list_bills(
                 )
             )
         laundry_id = resolve_laundry_id(current_user)
+        if hotel_id:
+            base_match = _merge_match(
+                base_match, await _hotel_link_match(hotel_id, laundry_id, client_name)
+            )
         # The tenant match is unconditional: with only a gate-pass date filter the
         # pipeline used to start with no $match at all and scanned every tenant's
         # bills before filtering. scoped_query() handles the empty-filter case.
@@ -931,15 +973,21 @@ async def list_bills(
             date_filter["$lte"] = day_query_end(date_to)
         query["created_at"] = date_filter
 
-    if client_name or search:
-        query.update(
-            _combine_name_filters(
-                get_search_token(client_name) if client_name else None,
-                get_search_token(search) if search else None,
-            )
-        )
+    # With a hotel id, the client name belongs to the hotel match as a legacy
+    # fallback (OR), not as a second top-level filter that would cancel it out.
+    name_filter = _combine_name_filters(
+        get_search_token(client_name) if client_name and not hotel_id else None,
+        get_search_token(search) if search else None,
+    )
+    if name_filter:
+        query.update(name_filter)
 
-    query = scoped_query(query, resolve_laundry_id(current_user))
+    laundry_id = resolve_laundry_id(current_user)
+    if hotel_id:
+        query = _merge_match(
+            query, await _hotel_link_match(hotel_id, laundry_id, client_name)
+        )
+    query = scoped_query(query, laundry_id)
     total = await bills_collection.count_documents(query)
     cursor = (
         bills_collection.find(query)
@@ -964,6 +1012,7 @@ async def list_bills(
 async def get_unbilled_gatepasses(
     client_name: Optional[str] = Query(None),
     current_user: dict = Depends(require_capability("bill:read")),
+    hotel_id: Optional[str] = None,
 ):
     """
     Returns gate passes that have items ready to be billed.
@@ -976,11 +1025,18 @@ async def get_unbilled_gatepasses(
 
     query = {"status": {"$nin": ["CANCELLED"]}}
 
-    if client_name:
+    if client_name and not hotel_id:
         query["client_name_search"] = get_search_token(client_name)
 
+    laundry_id = resolve_laundry_id(current_user)
+    if hotel_id:
+        query = _merge_match(
+            query,
+            await quotation_links.hotel_match(hotel_id, laundry_id, client_name),
+        )
+
     gp_cursor = gatepasses_collection.find(
-        scoped_query(query, resolve_laundry_id(current_user))
+        scoped_query(query, laundry_id)
     ).sort("receiving_date", -1)
 
     unbilled_gatepasses = []
@@ -1077,6 +1133,7 @@ async def get_unbilled_gatepasses(
                     "client_name": gp.get("client_name"),
                     "receiving_date": gp.get("receiving_date"),
                     "quotation_id": gp.get("quotation_id"),
+                    "hotel_id": gp.get("hotel_id"),
                     "delivery_ids": delivery_ids,
                     "unbilled_items": unbilled_items,
                     "total_unbilled_qty": total_unbilled_qty,

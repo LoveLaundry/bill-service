@@ -17,6 +17,7 @@ from ..database.main_db import (
 )
 from ..repositories.main_repository import bump_version, enqueue_sync
 from ..services import idempotency
+from ..services import quotation_links
 from ..services.gate_pass_records import create_gate_pass_record
 from ..services.hotel_code import format_bill_number, prefix_bill_number
 from ..services.manual_references import reserve_references
@@ -200,10 +201,18 @@ async def list_gate_passes(
     skip: int = Query(0, ge=0),
     limit: int = Query(5000, ge=1, le=5000),
     current_user: dict = Depends(require_capability("gatepass:read")),
+    hotel_id: Optional[str] = None,
 ):
     query = {}
 
-    if client_name:
+    if hotel_id:
+        # A platform-linked quotation is the canonical hotel identity. Stamped
+        # ids and the legacy client name remain readable as fallbacks.
+        match = await quotation_links.hotel_match(
+            hotel_id, resolve_laundry_id(current_user), client_name
+        )
+        query = {"$and": [query, match]} if query else match
+    elif client_name:
         # Search using HMAC token
         query["client_name_search"] = get_search_token(client_name)
 

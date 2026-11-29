@@ -47,6 +47,9 @@ class GatePassCreate(BaseModel):
     items: List[GatePassItem] = Field(min_length=1)
     notes: Optional[str] = None
     quotation_id: Optional[str] = None
+    # Additive link identity. When absent it is resolved from the quotation's
+    # side-car link at creation time; the original client_name is left intact.
+    hotel_id: Optional[str] = None
     status: str = "RECEIVED"  # RECEIVED or DRAFT (monthly-generated passes start in DRAFT)
     origin: Optional[dict] = None  # {"kind": "monthly", "year": int, "month": int, "day": int, "quotation_id": str}
 
@@ -145,6 +148,7 @@ class GatePassModel(BaseModel):
     status: str  # RECEIVED, PROCESSING, READY_FOR_DELIVERY, PARTIALLY_DELIVERED, DELIVERED, CANCELLED
     notes: Optional[str] = None
     quotation_id: Optional[str] = None
+    hotel_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
     adjustments: Optional[List[dict]] = []
@@ -345,6 +349,7 @@ class BillItemOut(BaseModel):
 
 class BillCreate(BaseModel):
     quotation_id: Optional[str] = None
+    hotel_id: Optional[str] = None
     client_name: str
     quotation_title: Optional[str] = None
     items: Optional[List[BillItemIn]] = None
@@ -368,6 +373,7 @@ class BillModel(BaseModel):
 
     verification: Optional[Verification] = None
     quotation_id: str
+    hotel_id: Optional[str] = None
     client_name: str
     manual_bill_number: Optional[str] = None
     manual_gate_pass_number: Optional[str] = None

@@ -23,6 +23,7 @@ from ..services.transaction_events import (
     EVENT_GATE_PASS_CREATED,
 )
 from ..services.manual_references import reserve_generated_reference
+from ..services import quotation_links
 from ..services.verification_service import attach_verification_to
 from ..models import GatePassCreate
 
@@ -156,6 +157,13 @@ async def create_gate_pass_record(
 
     now = datetime.now(timezone.utc)
     price_snapshot = await _quotation_price_snapshot(payload.quotation_id, laundry_id)
+    # The quotation link is authoritative. An explicitly provided id is only a
+    # fallback for legacy passes created without a quotation.
+    hotel_id = await quotation_links.active_hotel_id_for_quotation(
+        payload.quotation_id, laundry_id
+    )
+    if not hotel_id and payload.hotel_id:
+        hotel_id = str(payload.hotel_id).strip().lower() or None
     doc = {
         "laundry_id": laundry_id,
         "gate_pass_number": payload.gate_pass_number,
@@ -171,6 +179,7 @@ async def create_gate_pass_record(
         "status": status,
         "notes": payload.notes,
         "quotation_id": payload.quotation_id,
+        "hotel_id": hotel_id,
         "quotation_price_snapshot": {
             "quotation_id": payload.quotation_id,
             "captured_at": now,

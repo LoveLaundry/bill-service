@@ -35,6 +35,7 @@ from ..database.main_db import (
     gatepasses_collection,
     shop_bills_collection,
 )
+from ..services import quotation_links
 from ..tenancy import scoped_query
 
 router = APIRouter(prefix="/client-portal", tags=["client-portal"])
@@ -84,11 +85,18 @@ def resolve_client_scope(current_user: dict = Security(get_current_user)) -> Dic
     if client_type not in ("HOTEL", "SHOP"):
         raise HTTPException(status_code=403, detail="Client session has an unknown account type")
 
-    return {
+    result = {
         "laundry_id": laundry_id,
         "client_name": client_name,
         "client_type": client_type,
     }
+    # The registry id is the stable identity. Keep it out of the scope when the
+    # older token shape has none, so legacy sessions still resolve by name.
+    entity_field = "hotel_id" if client_type == "HOTEL" else "shop_id"
+    entity_id = str(scope.get(entity_field) or "").strip().lower()
+    if entity_id:
+        result[entity_field] = entity_id
+    return result
 
 
 def resolve_hotel_scope(current_user: dict = Security(get_current_user)) -> Dict[str, str]:
@@ -118,10 +126,40 @@ def require_side(scope: Dict[str, str], side: str) -> None:
         )
 
 
-def _client_query(scope: Dict[str, str]) -> dict:
-    """Tenant + hotel filter, built in exactly one place."""
+async def _client_query(scope: Dict[str, str]) -> dict:
+    """Tenant + hotel filter, built in exactly one place.
+
+    A token with a registry id uses that id first, with the name retained only
+    for legacy records that predate id stamping. Gate passes and bills priced
+    from a linked quotation are included even when their stored client name is
+    an old walk-in value. Without an id, the name-token filter remains in force.
+    """
+    name_match = {"client_name_search": get_search_token(scope["client_name"])}
+    entity_field = "hotel_id" if scope.get("client_type") == "HOTEL" else "shop_id"
+    entity_id = scope.get(entity_field)
+    if not entity_id:
+        return scoped_query(name_match, scope["laundry_id"])
+
+    if entity_field == "hotel_id":
+        # Hotel links are authoritative; the same helper is used by the staff
+        # lists, so a hotel sees exactly the records the laundry workspace sees.
+        return scoped_query(
+            await quotation_links.hotel_match(
+                entity_id, scope["laundry_id"], scope["client_name"]
+            ),
+            scope["laundry_id"],
+        )
+
+    # Shops have no quotation link side-car; keep the original identity/name
+    # behaviour for them.
     return scoped_query(
-        {"client_name_search": get_search_token(scope["client_name"])},
+        {
+            "$or": [
+                {entity_field: entity_id},
+                {**name_match, entity_field: {"$exists": False}},
+                {**name_match, entity_field: None},
+            ]
+        },
         scope["laundry_id"],
     )
 
@@ -154,7 +192,7 @@ async def portal_summary(
     Totals are computed from stored documents only — this service owns the
     arithmetic, the app never re-adds money.
     """
-    query = _client_query(scope)
+    query = await _client_query(scope)
 
     open_passes = await gatepasses_collection.count_documents(
         {**query, "status": {"$in": list(OPEN_GATEPASS_STATUSES)}}
@@ -220,7 +258,7 @@ async def portal_gate_passes(
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
 ) -> dict:
-    query = _client_query(scope)
+    query = await _client_query(scope)
     if status:
         query = {**query, "status": status.strip().upper()}
 
@@ -240,6 +278,8 @@ async def portal_gate_passes(
                 "id": str(decrypted.get("_id") or ""),
                 "gate_pass_number": decrypted.get("gate_pass_number"),
                 "client_name": decrypted.get("client_name"),
+                "quotation_id": decrypted.get("quotation_id"),
+                "hotel_id": decrypted.get("hotel_id"),
                 "receiving_date": _stamp(decrypted.get("receiving_date")),
                 "received_by": decrypted.get("received_by"),
                 "status": decrypted.get("status"),
@@ -258,7 +298,7 @@ async def portal_deliveries(
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
 ) -> dict:
-    query = _client_query(scope)
+    query = await _client_query(scope)
     if status:
         query = {**query, "status": status.strip().upper()}
 
@@ -297,7 +337,7 @@ async def portal_bills(
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
 ) -> dict:
-    query = _client_query(scope)
+    query = await _client_query(scope)
     if payment_status:
         query = {**query, "payment_status": payment_status.strip().upper()}
 
@@ -314,6 +354,8 @@ async def portal_bills(
                 "id": str(decrypted.get("_id") or ""),
                 "manual_bill_number": decrypted.get("manual_bill_number"),
                 "quotation_title": decrypted.get("quotation_title"),
+                "quotation_id": decrypted.get("quotation_id"),
+                "hotel_id": decrypted.get("hotel_id"),
                 "created_at": _stamp(decrypted.get("created_at")),
                 "total_quantity": decrypted.get("total_quantity"),
                 "grand_total": grand,
@@ -341,7 +383,7 @@ async def portal_bill_detail(
     except Exception:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
-    doc = await bills_collection.find_one({**_client_query(scope), "_id": oid})
+    doc = await bills_collection.find_one({**(await _client_query(scope)), "_id": oid})
     if not doc:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
@@ -353,6 +395,8 @@ async def portal_bill_detail(
         "id": str(decrypted.get("_id") or ""),
         "manual_bill_number": decrypted.get("manual_bill_number"),
         "quotation_title": decrypted.get("quotation_title"),
+        "quotation_id": decrypted.get("quotation_id"),
+        "hotel_id": decrypted.get("hotel_id"),
         "created_at": _stamp(decrypted.get("created_at")),
         "items": decrypted.get("items") or [],
         "total_quantity": decrypted.get("total_quantity"),
@@ -392,7 +436,7 @@ SHOP_BILL_PROJECTION = {
 @router.get("/shop/summary")
 async def shop_summary(scope: Dict[str, str] = Security(resolve_shop_scope)) -> dict:
     """Headline numbers for one shop account."""
-    query = _client_query(scope)
+    query = await _client_query(scope)
 
     bills_open = 0
     outstanding = 0.0
@@ -436,7 +480,7 @@ async def shop_bills(
     scope: Dict[str, str] = Security(resolve_shop_scope),
 ) -> dict:
     """This shop's bills, newest first."""
-    query = _client_query(scope)
+    query = await _client_query(scope)
     if status:
         query = {**query, "payment_status": status.strip().upper()}
 
@@ -476,7 +520,7 @@ async def shop_bill_detail(
 ) -> dict:
     """One bill, only if it belongs to the signed-in shop."""
     oid = _object_id(bill_id)
-    doc = await shop_bills_collection.find_one({**_client_query(scope), "_id": oid})
+    doc = await shop_bills_collection.find_one({**(await _client_query(scope)), "_id": oid})
     if not doc:
         raise HTTPException(status_code=404, detail="Bill not found")
 

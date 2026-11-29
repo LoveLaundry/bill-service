@@ -6,6 +6,7 @@ rather than client-side addition, and that a guest of hotel A can never read a
 document of hotel B — including by guessing a record id.
 """
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -62,11 +63,15 @@ async def seed_bill(
     status="PENDING",
     created=None,
     number="B-1",
+    hotel_id=None,
+    quotation_id=None,
 ):
     doc = {
         "laundry_id": laundry,
         "client_name": hotel,
         "client_name_search": get_search_token(hotel),
+        "hotel_id": hotel_id,
+        "quotation_id": quotation_id,
         "manual_bill_number": number,
         "quotation_title": "Monthly linen",
         "items": [{"item_name": "Sheet", "quantity": 10, "amount": grand}],
@@ -87,12 +92,14 @@ async def seed_bill(
     return result.inserted_id
 
 
-async def seed_gate_pass(mocked_db, *, hotel, laundry=LAUNDRY, status="RECEIVED", number="GP-1"):
+async def seed_gate_pass(mocked_db, *, hotel, laundry=LAUNDRY, status="RECEIVED", number="GP-1", hotel_id=None, quotation_id=None):
     doc = {
         "laundry_id": laundry,
         "gate_pass_number": number,
         "client_name": hotel,
         "client_name_search": get_search_token(hotel),
+        "hotel_id": hotel_id,
+        "quotation_id": quotation_id,
         "receiving_date": _now().isoformat(),
         "received_by": "Driver",
         "status": status,
@@ -144,6 +151,20 @@ def test_client_scope_is_extracted():
 def test_scope_normalises_the_laundry_id():
     scope = resolve_client_scope(current_user=client_session(laundry="LoveLaundry"))
     assert scope["laundry_id"] == "lovelaundry"
+
+
+def test_client_scope_preserves_the_registry_hotel_id():
+    session = client_session()
+    session["client_scope"]["hotel_id"] = "Grand-Hotel"
+    assert resolve_client_scope(current_user=session)["hotel_id"] == "grand-hotel"
+
+
+def test_legacy_scope_without_hotel_id_still_resolves_by_name():
+    assert resolve_client_scope(current_user=client_session()) == {
+        "laundry_id": LAUNDRY,
+        "client_name": HOTEL_A,
+        "client_type": "HOTEL",
+    }
 
 
 def test_staff_token_cannot_use_the_portal():
@@ -252,3 +273,74 @@ async def test_deliveries_are_scoped_to_the_hotel(mocked_db):
     result = await client_portal.portal_deliveries(status=None, skip=0, limit=50, scope=resolve_client_scope(client_session()))
     assert result["total"] == 1
     assert result["items"][0]["client_name"] == HOTEL_A
+
+
+def linked_session(hotel_id="grand-hotel"):
+    session = client_session()
+    session["client_scope"]["hotel_id"] = hotel_id
+    return session
+
+
+async def test_hotel_id_scope_beats_a_shared_client_name(mocked_db):
+    await seed_gate_pass(mocked_db, hotel=HOTEL_A, hotel_id="rival-hotel", number="GP-RIVAL")
+    await seed_gate_pass(mocked_db, hotel="Renamed Hotel", hotel_id="grand-hotel", number="GP-LINK")
+    # Legacy documents without hotel_id still resolve by name.
+    await seed_gate_pass(mocked_db, hotel=HOTEL_A, number="GP-LEGACY")
+
+    result = await client_portal.portal_gate_passes(
+        status=None, skip=0, limit=50, scope=resolve_client_scope(linked_session())
+    )
+
+    assert sorted(item["gate_pass_number"] for item in result["items"]) == [
+        "GP-LEGACY",
+        "GP-LINK",
+    ]
+
+
+async def test_portal_exposes_linked_contract_identity(mocked_db):
+    await seed_bill(
+        mocked_db,
+        hotel="Renamed Hotel",
+        hotel_id="grand-hotel",
+        quotation_id="quote-42",
+        number="B-LINKED",
+    )
+
+    result = await client_portal.portal_bills(
+        payment_status=None, skip=0, limit=50, scope=resolve_client_scope(linked_session())
+    )
+
+    assert result["total"] == 1
+    bill = result["items"][0]
+    assert bill["hotel_id"] == "grand-hotel"
+    assert bill["quotation_id"] == "quote-42"
+
+
+async def test_linked_quotation_reveals_legacy_records_without_hotel_id(mocked_db, monkeypatch):
+    monkeypatch.setattr(
+        client_portal.quotation_links,
+        "linked_quotation_ids_for_hotels",
+        AsyncMock(return_value=["quote-42"]),
+    )
+    await seed_gate_pass(mocked_db, hotel="Old Walk In", quotation_id="quote-42", number="GP-QUOTED")
+    await seed_bill(mocked_db, hotel="Old Walk In", quotation_id="quote-42", number="B-QUOTED")
+    # A stamped rival hotel must not be borrowed just because its quotation is
+    # linked elsewhere.
+    await seed_gate_pass(
+        mocked_db,
+        hotel="Old Walk In",
+        hotel_id="rival-hotel",
+        quotation_id="quote-42",
+        number="GP-RIVAL-QUOTED",
+    )
+
+    scope = resolve_client_scope(linked_session())
+    gate_passes = await client_portal.portal_gate_passes(
+        status=None, skip=0, limit=50, scope=scope
+    )
+    bills = await client_portal.portal_bills(
+        payment_status=None, skip=0, limit=50, scope=scope
+    )
+
+    assert [item["gate_pass_number"] for item in gate_passes["items"]] == ["GP-QUOTED"]
+    assert [item["manual_bill_number"] for item in bills["items"]] == ["B-QUOTED"]
