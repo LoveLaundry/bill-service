@@ -48,7 +48,15 @@ def verify_token(token: str) -> dict:
 def get_current_user(credentials=Security(security)) -> dict:
     """FastAPI dependency to validate JWT authorization header."""
     token = credentials.credentials
-    return verify_token(token)
+    payload = verify_token(token)
+    # Client portal tokens are scoped to client endpoints only. They must never
+    # be accepted on staff/resource endpoints.
+    if payload.get("token_kind") == "client" or isinstance(payload.get("client_scope"), dict):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client session tokens are not valid for staff endpoints",
+        )
+    return payload
 
 
 def require_role(allowed_roles: list):
