@@ -44,6 +44,7 @@ COLLECTION_NAMES = [
     "legacy_invoices_collection",
     "manual_references_collection",
     "company_settings_collection",
+    "client_accounts_collection",
     "linen_events_collection",
     "linens_collection",
     "live_clocks_collection",

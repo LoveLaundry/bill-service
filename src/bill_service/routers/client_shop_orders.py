@@ -17,9 +17,10 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Security
 from pydantic import BaseModel, Field
 
+from ..auth_helper import get_current_client
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import gatepasses_collection, payments_collection, shop_bills_collection
 from ..services.gate_pass_records import create_gate_pass_record
@@ -30,16 +31,21 @@ from .client_portal import BILL_SENSITIVE, GP_SENSITIVE, require_side, resolve_c
 router = APIRouter(prefix="/client-portal", tags=["client-portal"])
 
 
-def resolve_shop_scope(session: dict = Depends(resolve_client_scope)) -> Dict[str, str]:
+def resolve_shop_scope(current_user: dict = Security(get_current_client)) -> Dict[str, str]:
     """Shop sessions only — a hotel must not raise a laundry order.
 
-    ``resolve_client_scope`` returns a flat scope (laundry_id, client_name,
-    client_type), not a nested ``client_scope`` object. Reuse the same side
-    guard as the rest of the portal so a shop is never blocked by its own
-    scope check.
+    Preserve the verified session metadata alongside the normalized scope;
+    order creation needs the actor identity for its audit record.
     """
-    require_side(session, "SHOP")
-    return session
+    scope = resolve_client_scope(current_user)
+    require_side(scope, "SHOP")
+    return {
+        "auth_id": current_user.get("auth_id"),
+        "user_id": current_user.get("user_id"),
+        "user_name": current_user.get("user_name"),
+        "role": current_user.get("role"),
+        "client_scope": scope,
+    }
 
 
 class ShopOrderLine(BaseModel):

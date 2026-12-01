@@ -1,0 +1,259 @@
+import httpx
+from fastapi import FastAPI
+from fastapi.security import HTTPAuthorizationCredentials
+
+from bill_service.auth_helper import create_access_token, get_current_client
+from bill_service.crypto_helper import get_search_token
+from bill_service.database import main_db
+from bill_service.routers import client_portal, client_shop_orders, linens
+from bill_service.services.tag_identity import structured_linen_id
+
+
+app = FastAPI()
+app.include_router(client_portal.router)
+app.include_router(client_shop_orders.router)
+app.include_router(linens.router)
+app.include_router(linens.client_router)
+
+
+def client_token(*, client_type="HOTEL", client_name="Cinnamon Grand"):
+    return create_access_token(
+        {
+            "user_id": "client-1",
+            "auth_id": "front-desk",
+            "user_name": "Front Desk",
+            "role": "HOTEL_MANAGER" if client_type == "HOTEL" else "SHOP_ADMIN",
+            "token_kind": "client",
+            "client_scope": {
+                "laundry_id": "lovelaundry",
+                "client_type": client_type,
+                "client_name": client_name,
+            },
+        }
+    )
+
+
+async def seed_client(
+    *, client_type="HOTEL", status="active", hotel_id=None, role_id=None
+):
+    client_name = "Cinnamon Grand" if client_type == "HOTEL" else "Raman Stores"
+    account = {
+        "laundry_id": "lovelaundry",
+        "client_type": client_type,
+        "client_name": client_name,
+        "auth_id": "front-desk",
+        "user_name": "Front Desk",
+        "role_id": role_id
+        or ("HOTEL_MANAGER" if client_type == "HOTEL" else "SHOP_ADMIN"),
+        "status": status,
+    }
+    if hotel_id:
+        account["hotel_id"] = hotel_id
+    await main_db.client_accounts_collection.insert_one(account)
+    return client_name
+
+
+async def seed_linen(*, hotel_id, hotel_code, client_name, sequence=1, status="IN_STOCK"):
+    linen_id = structured_linen_id("BEDSHEET", "Single bedsheet", hotel_code, sequence)
+    await main_db.linens_collection.insert_one(
+        {
+            "laundry_id": "lovelaundry",
+            "hotel_id": hotel_id,
+            "hotel_code": hotel_code,
+            "client_name": client_name,
+            "client_name_search": get_search_token(client_name),
+            "linen_id": linen_id,
+            "category": "BEDSHEET",
+            "item_type": "Single bedsheet",
+            "status": status,
+            "condition": "GOOD",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+        }
+    )
+    return linen_id
+
+
+async def request(method, path, token, payload=None):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        return await client.request(
+            method,
+            path,
+            headers={"Authorization": f"Bearer {token}"},
+            json=payload,
+        )
+
+
+async def test_hotel_client_token_reaches_client_portal_routes(mocked_db):
+    await seed_client()
+
+    response = await request("GET", "/client-portal/summary", client_token())
+
+    assert response.status_code == 200
+
+
+async def test_client_scope_is_reloaded_from_the_live_account(mocked_db):
+    await seed_client()
+    token = create_access_token(
+        {
+            "auth_id": "front-desk",
+            "token_kind": "client",
+            "client_scope": {
+                "laundry_id": "lovelaundry",
+                "client_type": "HOTEL",
+                "client_name": "Stale hotel name",
+            },
+        }
+    )
+
+    session = await get_current_client(
+        HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+    )
+
+    assert session["client_scope"]["client_name"] == "Cinnamon Grand"
+
+
+async def test_disabled_client_is_rejected_at_the_portal_boundary(mocked_db):
+    await seed_client(status="suspended")
+
+    response = await request("GET", "/client-portal/summary", client_token())
+
+    assert response.status_code == 403
+
+
+async def test_client_account_with_platform_role_cannot_scan_as_platform(mocked_db):
+    await seed_client(hotel_id="hotel-a", role_id="PLATFORM_ADMIN")
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+        status="AT_LAUNDRY",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "start_wash"},
+    )
+
+    assert response.status_code == 403
+    linen = await main_db.linens_collection.find_one({"linen_id": linen_code})
+    assert linen["status"] == "AT_LAUNDRY"
+    assert await main_db.linen_events_collection.count_documents(
+        {"linen_id": linen_code}
+    ) == 0
+
+
+async def test_shop_portal_dependency_preserves_scope_for_order_reads(mocked_db):
+    await seed_client(client_type="SHOP")
+
+    response = await request(
+        "GET",
+        "/client-portal/shop/orders",
+        client_token(client_type="SHOP", client_name="Raman Stores"),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"total": 0, "items": []}
+
+
+async def test_client_token_remains_rejected_by_staff_linen_routes(mocked_db):
+    await seed_client()
+
+    response = await request("GET", "/linens", client_token())
+
+    assert response.status_code == 403
+
+
+async def test_hotel_linen_list_is_scoped_to_its_hotel_and_laundry(mocked_db):
+    await seed_client(hotel_id="hotel-a")
+    own_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+    await seed_linen(
+        hotel_id="hotel-b",
+        hotel_code="GF",
+        client_name="Galle Face Hotel",
+    )
+
+    response = await request("GET", "/client-portal/linens", client_token())
+
+    assert response.status_code == 200
+    assert [row["linen_id"] for row in response.json()["items"]] == [own_code]
+
+
+async def test_hotel_can_record_linen_out_and_read_its_audit_history(mocked_db):
+    await seed_client(hotel_id="hotel-a")
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "linen_out"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "COLLECTED"
+
+    linen_event = await main_db.linen_events_collection.find_one(
+        {"linen_id": linen_code}
+    )
+    assert linen_event["actor_side"] == "HOTEL"
+    assert linen_event["action"] == "collect"
+
+    audit_event = await main_db.audit_collection.find_one(
+        {"action": "scan:collect", "details.linen_id": linen_code}
+    )
+    assert audit_event is not None
+
+    history = await request(
+        "GET",
+        f"/client-portal/linens/{linen_code}/events",
+        client_token(),
+    )
+    assert history.status_code == 200
+    assert history.json()["items"][0]["action"] == "collect"
+
+
+async def test_hotel_cannot_scan_another_hotel_or_run_laundry_processing(mocked_db):
+    await seed_client(hotel_id="hotel-a")
+    foreign_code = await seed_linen(
+        hotel_id="hotel-b",
+        hotel_code="GF",
+        client_name="Galle Face Hotel",
+    )
+
+    foreign_response = await request(
+        "POST",
+        f"/client-portal/linens/{foreign_code}/scan",
+        client_token(),
+        {"action": "linen_out"},
+    )
+    assert foreign_response.status_code == 404
+
+    own_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+        sequence=2,
+    )
+    laundry_action = await request(
+        "POST",
+        f"/client-portal/linens/{own_code}/scan",
+        client_token(),
+        {"action": "receive"},
+    )
+    assert laundry_action.status_code == 403
+    own_linen = await main_db.linens_collection.find_one({"linen_id": own_code})
+    assert own_linen["status"] == "IN_STOCK"

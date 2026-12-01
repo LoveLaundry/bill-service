@@ -33,6 +33,8 @@ linen_category_mappings_collection: AsyncIOMotorCollection = _db.get_collection(
 linen_tag_sequences_collection: AsyncIOMotorCollection = _db.get_collection("linen_tag_sequences")
 manual_references_collection: AsyncIOMotorCollection = _db.get_collection("manual_references")
 hotel_codes_collection: AsyncIOMotorCollection = _db.get_collection("hotel_codes")
+# Read-only client-account lookup; user-service owns all writes to this collection.
+client_accounts_collection: AsyncIOMotorCollection = _db.get_collection("client_accounts")
 # Owned by laundry-management, but shared through the same MAIN database. The
 # scanner reads the admin-defined linen transition policy from here so the
 # single source of truth stays in Company Settings.

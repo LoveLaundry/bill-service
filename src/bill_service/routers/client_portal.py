@@ -1,4 +1,4 @@
-"""Hotel client portal — read-only views for an external hotel account.
+"""Hotel and shop client portal endpoints.
 
 Isolation model
 ---------------
@@ -15,8 +15,8 @@ by *both* the laundry and the hotel name:
 search token (exactly like the staff endpoints do) and results must be passed
 through ``decrypt_dict`` before they leave the service.
 
-Read-only by construction: this router defines no write verb. A hotel cannot
-create a gate pass, edit a bill, or touch a payment; those stay staff actions.
+Hotel routes remain read-only except for explicitly permitted linen custody
+scans. Shop order writes live in ``client_shop_orders``.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from fastapi import APIRouter, HTTPException, Query, Security
 from bson import ObjectId
 
 from ..app_time import month_bounds, today as business_today
-from ..auth_helper import get_current_user
+from ..auth_helper import get_current_client
 from ..crypto_helper import decrypt_dict, get_search_token
 from ..database.main_db import (
     bills_collection,
@@ -60,7 +60,7 @@ OUTSTANDING_STATUSES = ("PENDING", "ISSUED", "PARTIALLY_PAID")
 _SUM_SCAN_LIMIT = 5000
 
 
-def resolve_client_scope(current_user: dict = Security(get_current_user)) -> Dict[str, str]:
+def resolve_client_scope(current_user: dict = Security(get_current_client)) -> Dict[str, str]:
     """Return the (laundry, hotel) pair this request may read.
 
     Fails closed: a staff token, a support token, or a malformed scope is a 403
@@ -99,11 +99,11 @@ def resolve_client_scope(current_user: dict = Security(get_current_user)) -> Dic
     return result
 
 
-def resolve_hotel_scope(current_user: dict = Security(get_current_user)) -> Dict[str, str]:
+def resolve_hotel_scope(current_user: dict = Security(get_current_client)) -> Dict[str, str]:
     return _side_scope(current_user, "HOTEL")
 
 
-def resolve_shop_scope(current_user: dict = Security(get_current_user)) -> Dict[str, str]:
+def resolve_shop_scope(current_user: dict = Security(get_current_client)) -> Dict[str, str]:
     return _side_scope(current_user, "SHOP")
 
 

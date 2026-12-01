@@ -56,9 +56,8 @@ _LAUNDRY_ROLES = frozenset(
         "LAUNDRY_STAFF",
     }
 )
-_HOTEL_PREFIX = "HOTEL_"
-_SHOP_PREFIX = "SHOP_"
-_LAUNDRY_PREFIX = "LAUNDRY_"
+_HOTEL_ROLES = frozenset({"HOTEL_ADMIN", "HOTEL_MANAGER", "HOTEL_STAFF"})
+_SHOP_ROLES = frozenset({"SHOP_ADMIN", "SHOP_MANAGER", "SHOP_STAFF"})
 
 
 def _values(value) -> set[str]:
@@ -94,6 +93,19 @@ def scan_side(principal: dict) -> str:
 
     if not isinstance(principal, dict):
         return "unknown"
+    scope = principal.get("client_scope")
+    if not isinstance(scope, dict):
+        scope = {}
+    if principal.get("token_kind") == "client":
+        client_type = str(
+            principal.get("client_type") or scope.get("client_type") or ""
+        ).strip().upper()
+        if client_type == "HOTEL":
+            return "hotel"
+        if client_type == "SHOP":
+            return "shop"
+        return "unknown"
+
     roles = (
         _values(principal.get("role_names"))
         | _values(principal.get("role_ids"))
@@ -103,33 +115,14 @@ def scan_side(principal: dict) -> str:
     if roles & _PLATFORM_ROLES or principal.get("platform_admin") or principal.get("support_entry"):
         return "platform"
 
-    client_type = str(principal.get("client_type") or "").strip().upper()
-    scope = principal.get("client_scope")
-    if not isinstance(scope, dict):
-        scope = {}
-    if not client_type:
-        client_type = str(scope.get("client_type") or "").strip().upper()
-
-    hotel_roles = {r for r in roles if r.startswith(_HOTEL_PREFIX)}
-    shop_roles = {r for r in roles if r.startswith(_SHOP_PREFIX)}
-    if not client_type:
-        if shop_roles:
-            client_type = "SHOP"
-        elif hotel_roles:
-            client_type = "HOTEL"
-    if client_type in {"HOTEL", "SHOP"}:
-        return client_type.lower()
-    if hotel_roles:
+    if roles & _HOTEL_ROLES:
         return "hotel"
-    if shop_roles:
+    if roles & _SHOP_ROLES:
         return "shop"
 
-    # A role identifies the side of the cycle. A laundry tenant claim without a
-    # recognised client role is a laundry principal; a token with neither is
-    # deliberately unknown and fails closed.
-    if roles & _LAUNDRY_ROLES or any(r.startswith(_LAUNDRY_PREFIX) for r in roles):
-        return "laundry"
-    if principal.get("laundry_id") or scope.get("laundry_id"):
+    # A tenant claim establishes data scope, not scan capability. Only explicit
+    # laundry roles may use the laundry-side scan actions.
+    if roles & _LAUNDRY_ROLES:
         return "laundry"
     return "unknown"
 

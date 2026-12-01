@@ -16,6 +16,10 @@ if not _jwt_secret:
     raise RuntimeError("FATAL: JWT_SECRET environment variable is not set. Refusing to start.")
 JWT_SECRET = _jwt_secret
 JWT_ALGORITHM = "HS256"
+CLIENT_ROLE_ALLOWLIST = {
+    "HOTEL": frozenset({"HOTEL_ADMIN", "HOTEL_MANAGER", "HOTEL_STAFF"}),
+    "SHOP": frozenset({"SHOP_ADMIN", "SHOP_MANAGER", "SHOP_STAFF"}),
+}
 
 security = HTTPBearer()
 
@@ -56,6 +60,99 @@ def get_current_user(credentials=Security(security)) -> dict:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Client session tokens are not valid for staff endpoints",
         )
+    return payload
+
+
+async def get_current_client(credentials=Security(security)) -> dict:
+    """Resolve a live hotel/shop account without granting staff access."""
+    payload = verify_token(credentials.credentials)
+    scope = payload.get("client_scope")
+    if (
+        payload.get("token_kind") != "client"
+        or not isinstance(scope, dict)
+        or "laundry_id" in payload
+        or "laundries" in payload
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This endpoint requires a client account",
+        )
+
+    auth_id = str(payload.get("auth_id") or "").strip()
+    laundry_id = str(scope.get("laundry_id") or "").strip().lower()
+    if not auth_id or not laundry_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client session has an incomplete account scope",
+        )
+
+    from pymongo.errors import PyMongoError
+
+    from .database.main_db import client_accounts_collection
+
+    try:
+        account = await client_accounts_collection.find_one(
+            {"laundry_id": laundry_id, "auth_id": auth_id}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Client account verification is temporarily unavailable",
+        ) from exc
+
+    if not account:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Client account no longer exists",
+        )
+    if str(account.get("status") or "unset").strip().lower() in {
+        "inactive",
+        "disabled",
+        "suspended",
+        "blocked",
+        "deleted",
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This client account is inactive",
+        )
+
+    account_laundry = str(account.get("laundry_id") or "").strip().lower()
+    client_type = str(account.get("client_type") or "HOTEL").strip().upper()
+    client_name = str(account.get("client_name") or "").strip()
+    if (
+        account_laundry != laundry_id
+        or client_type not in {"HOTEL", "SHOP"}
+        or not client_name
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client account has an invalid scope",
+        )
+
+    client_role = str(account.get("role_id") or payload.get("role") or "").strip().upper()
+    if client_role not in CLIENT_ROLE_ALLOWLIST[client_type]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client account has an invalid role",
+        )
+
+    client_scope = {
+        "laundry_id": account_laundry,
+        "client_name": client_name,
+        "client_type": client_type,
+    }
+    entity_field = "hotel_id" if client_type == "HOTEL" else "shop_id"
+    entity_id = str(account.get(entity_field) or "").strip().lower()
+    if entity_id:
+        client_scope[entity_field] = entity_id
+
+    payload["client_scope"] = client_scope
+    payload["role"] = client_role
+    payload["platform_admin"] = False
+    payload.pop("support_entry", None)
+    payload["status"] = account.get("status")
+    payload["user_name"] = account.get("user_name") or payload.get("user_name")
     return payload
 
 

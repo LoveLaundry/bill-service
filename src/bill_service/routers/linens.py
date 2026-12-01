@@ -10,7 +10,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from ..auth_helper import require_capability
+from ..auth_helper import get_current_client, require_capability
 from ..scan_policy import (
     allowed_scan_actions,
     assert_scan_action_allowed,
@@ -54,8 +54,10 @@ from ..services.linen_transition_policy import (
     load_transition_policy,
     violation_mode,
 )
+from .client_portal import resolve_hotel_scope
 
 router = APIRouter(prefix="/linens", tags=["linens"])
+client_router = APIRouter(prefix="/client-portal", tags=["client-portal"])
 
 # Scanner clients still call the older `/linen/items/...` vocabulary. This
 # alias reuses the canonical handlers below; it defines no second lifecycle.
@@ -141,6 +143,38 @@ def _parse_object_id(linen_id: str) -> ObjectId:
         raise HTTPException(status_code=400, detail="Invalid linen document ID")
 
 
+def _hotel_linen_query(scope: dict, query: dict | None = None) -> dict:
+    """Scope hotel linen by registry identity, with name-only legacy fallback."""
+    name_filter = {"client_name_search": get_search_token(scope["client_name"])}
+    legacy_hotel = {
+        "$and": [
+            name_filter,
+            {"$or": [{"hotel_id": {"$exists": False}}, {"hotel_id": None}]},
+        ]
+    }
+    hotel_id = scope.get("hotel_id")
+    owner_filter = (
+        {"$or": [{"hotel_id": hotel_id}, legacy_hotel]}
+        if hotel_id
+        else legacy_hotel
+    )
+    filters = [owner_filter]
+    if query:
+        filters.append(dict(query))
+    return scoped_query({"$and": filters}, scope["laundry_id"])
+
+
+async def _hotel_linen_by_code(code: str, scope: dict) -> tuple[dict, dict]:
+    linen_code = str(code or "").strip().upper()
+    if not is_valid_structured_id(linen_code):
+        raise HTTPException(status_code=400, detail="Unsupported tag code format")
+    query = _hotel_linen_query(scope, {"linen_id": linen_code})
+    doc = await linens_collection.find_one(query)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Linen not found")
+    return doc, query
+
+
 async def _owned_linen(oid, current_user: dict, label: str = "Linen not found"):
     """Fetch a linen doc iff it belongs to the caller's laundry."""
     laundry_id = resolve_laundry_id(current_user)
@@ -156,10 +190,33 @@ async def _note_change(laundry_id: str, reason: str) -> None:
     await bump_live_clock(laundry_id, reason)
 
 
-async def _log_audit(user_id: str, action: str, entity: str, entity_id: str, laundry_id: str | None = None):
+async def _log_audit(
+    user_id: str,
+    action: str,
+    entity: str,
+    entity_id: str,
+    laundry_id: str | None = None,
+    details: dict | None = None,
+):
     # One writer, one schema — see router_utils.log_audit.
     from ..router_utils import log_audit as canonical_log_audit
-    return await canonical_log_audit(user_id, action, entity, entity_id, None, None, laundry_id)
+    return await canonical_log_audit(
+        user_id,
+        action,
+        entity,
+        entity_id,
+        details=details,
+        laundry_id=laundry_id,
+    )
+
+
+def _linen_state_filter(doc: dict) -> dict:
+    """Match the exact state read before a scan to prevent stale transitions."""
+    state_filter = {
+        "status": doc["status"] if "status" in doc else {"$exists": False},
+        "updated_at": doc["updated_at"] if "updated_at" in doc else {"$exists": False},
+    }
+    return state_filter
 
 
 # --- Scan action contract ---
@@ -437,7 +494,18 @@ async def list_transitions(
     tenant admin's policy from Company Settings, returned here so clients can
     show which target states are valid from each current state.
     """
-    policy = await load_transition_policy(current_user)
+    client_scope = current_user.get("client_scope")
+    client_laundry_id = None
+    if current_user.get("token_kind") == "client":
+        client_laundry_id = (
+            client_scope.get("laundry_id")
+            if isinstance(client_scope, dict)
+            else current_user.get("laundry_id")
+        )
+    policy = await load_transition_policy(
+        current_user,
+        laundry_id=client_laundry_id,
+    )
     return LinenTransitionList(
         groups=_transition_catalogue_for(current_user),
         statuses=list(LINEN_STATUSES),
@@ -762,7 +830,14 @@ async def scan_linen(
     if payload.location:
         update_fields["location"] = payload.location
 
-    await linens_collection.update_one(owned_filter(oid, laundry_id), {"$set": update_fields})
+    update_filter = owned_filter(oid, laundry_id)
+    update_filter.update(_linen_state_filter(doc))
+    result = await linens_collection.update_one(update_filter, {"$set": update_fields})
+    if result.matched_count == 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Linen changed during this scan. Refresh its status and try again.",
+        )
 
     # Create event record (audit trail — never overwritten)
     event_doc = {
@@ -779,8 +854,18 @@ async def scan_linen(
     }
     await linen_events_collection.insert_one(event_doc)
 
-    await _log_audit(current_user.get("user_id", ""), f"scan:{action}", "linen", doc_id)
     await _note_change(laundry_id, f"scan:{action}")
+    audit_written = await _log_audit(
+        current_user.get("user_id", ""), f"scan:{action}", "linen", doc_id
+    )
+    if not audit_written:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Linen status and scan history were saved, but the central audit "
+                "log is unavailable. Do not retry this scan."
+            ),
+        )
 
     # Return updated linen
     updated_doc = await linens_collection.find_one({"_id": oid})
@@ -867,7 +952,19 @@ async def bulk_scan_linens(
         if location:
             update_fields["location"] = location
 
-        await linens_collection.update_one(owned_filter(doc["_id"], laundry_id), {"$set": update_fields})
+        update_filter = owned_filter(doc["_id"], laundry_id)
+        update_filter.update(_linen_state_filter(doc))
+        update_result = await linens_collection.update_one(
+            update_filter, {"$set": update_fields}
+        )
+        if update_result.matched_count == 0:
+            errors.append(
+                {
+                    "linen_id": code,
+                    "error": "Linen changed during this scan. Refresh its status and retry the item.",
+                }
+            )
+            continue
 
         event_doc = {
             "laundry_id": laundry_id,
@@ -887,9 +984,22 @@ async def bulk_scan_linens(
             result_row["warning"] = policy_warning
         results.append(result_row)
 
-    await _log_audit(current_user.get("user_id", ""), f"bulk_scan:{action}", "linen", f"count={len(results)}")
     if results:
         await _note_change(laundry_id, f"bulk_scan:{action}")
+    audit_written = await _log_audit(
+        current_user.get("user_id", ""),
+        f"bulk_scan:{action}",
+        "linen",
+        f"count={len(results)}",
+    )
+    if not audit_written:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Some linen scans may have been saved, but the central audit log "
+                "is unavailable. Do not retry the batch; verify each linen status."
+            ),
+        )
 
     return {
         "processed": results,
@@ -1041,3 +1151,163 @@ async def generate_linen_tags(
     await _note_change(laundry_id, "generate_tags")
 
     return {"items": created, "count": len(created)}
+
+
+@client_router.get("/linens")
+async def list_hotel_linens(
+    search: Optional[str] = Query(None, max_length=MAX_SEARCH_LENGTH),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=500),
+    scope: dict = Depends(resolve_hotel_scope),
+):
+    query: dict = {}
+    if status_filter:
+        query["status"] = status_filter.strip().upper()
+    if search:
+        pattern = _search_pattern(search)
+        query["$or"] = [
+            {"linen_id": {"$regex": pattern, "$options": "i"}},
+            {"item_type": {"$regex": pattern, "$options": "i"}},
+            {"description": {"$regex": pattern, "$options": "i"}},
+        ]
+
+    owned_query = _hotel_linen_query(scope, query)
+    total = await linens_collection.count_documents(owned_query)
+    cursor = (
+        linens_collection.find(owned_query)
+        .sort("last_scanned_date", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+    items = [_serialize(doc) async for doc in cursor]
+    return {"items": items, "total": total}
+
+
+@client_router.get("/linens/{linen_code}/events")
+async def list_hotel_linen_events(
+    linen_code: str,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    scope: dict = Depends(resolve_hotel_scope),
+):
+    doc, _ = await _hotel_linen_by_code(linen_code, scope)
+    query = scoped_query(
+        {"linen_id": doc["linen_id"]},
+        scope["laundry_id"],
+    )
+    total = await linen_events_collection.count_documents(query)
+    cursor = (
+        linen_events_collection.find(query)
+        .sort("timestamp", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+    items = [_serialize(event) async for event in cursor]
+    return {"items": items, "total": total}
+
+
+@client_router.get("/linens/{linen_code}")
+async def get_hotel_linen(
+    linen_code: str,
+    scope: dict = Depends(resolve_hotel_scope),
+):
+    doc, _ = await _hotel_linen_by_code(linen_code, scope)
+    return _serialize(dict(doc))
+
+
+@client_router.post("/linens/{linen_code}/scan")
+async def scan_hotel_linen(
+    linen_code: str,
+    payload: LinenScanAction,
+    current_user: dict = Depends(get_current_client),
+):
+    scope = resolve_hotel_scope(current_user)
+    doc, owner_query = await _hotel_linen_by_code(linen_code, scope)
+    action = assert_scan_action_allowed(current_user, payload.action)
+    to_status = ACTION_STATUS_MAP.get(action)
+    if not to_status:
+        raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+
+    policy = await load_transition_policy(
+        current_user,
+        laundry_id=scope["laundry_id"],
+        strict=True,
+    )
+    from_status = str(doc.get("status") or "IN_STOCK")
+    reason = check_transition(policy, from_status, to_status)
+    if reason and violation_mode(policy) == "block":
+        raise HTTPException(status_code=409, detail=reason)
+
+    now = datetime.now(timezone.utc)
+    update_filter = dict(owner_query)
+    update_filter.update(_linen_state_filter(doc))
+    result = await linens_collection.update_one(
+        update_filter,
+        {
+            "$set": {
+                "status": to_status,
+                "last_scanned_date": now,
+                "updated_at": now,
+            }
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Linen changed during this scan. Refresh its status and try again.",
+        )
+
+    actor_id = str(current_user.get("user_id") or current_user.get("auth_id") or "")
+    notes = payload.notes
+    if reason:
+        notes = f"{notes}: {reason}" if notes else reason
+    event = {
+        "laundry_id": scope["laundry_id"],
+        "hotel_id": scope.get("hotel_id"),
+        "actor_side": "HOTEL",
+        "actor_id": actor_id,
+        "linen_id": doc["linen_id"],
+        "action": action,
+        "from_status": from_status,
+        "to_status": to_status,
+        "location": None,
+        "user": current_user.get("user_name") or actor_id,
+        "related_order": None,
+        "notes": notes,
+        "timestamp": now,
+    }
+    await linen_events_collection.insert_one(event)
+    await _note_change(scope["laundry_id"], f"client_scan:{action}")
+
+    audit_written = await _log_audit(
+        actor_id,
+        f"scan:{action}",
+        "linen",
+        str(doc["_id"]),
+        scope["laundry_id"],
+        details={
+            "actor_side": "HOTEL",
+            "hotel_id": scope.get("hotel_id"),
+            "linen_id": doc["linen_id"],
+            "from_status": from_status,
+            "to_status": to_status,
+            "notes": payload.notes,
+        },
+    )
+    if not audit_written:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Linen status and scan history were saved, but the central audit "
+                "log is unavailable. Do not retry this scan."
+            ),
+        )
+
+    updated = await linens_collection.find_one(owner_query)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Linen not found")
+    serialized = _serialize(updated)
+    if reason:
+        serialized["transition_warning"] = reason
+    return serialized

@@ -13,6 +13,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from fastapi import HTTPException, status
+from pymongo.errors import PyMongoError
+
 from ..database.main_db import company_settings_collection
 from ..tenancy import resolve_laundry_id, scoped_query
 
@@ -65,17 +68,24 @@ def normalize_policy(value: Any) -> Dict[str, Any]:
     }
 
 
-async def load_transition_policy(current_user: Optional[dict]) -> Dict[str, Any]:
-    """Read the tenant's linen transition policy (fail-soft to defaults)."""
+async def load_transition_policy(
+    current_user: Optional[dict],
+    *,
+    laundry_id: Optional[str] = None,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    """Read the tenant's policy, optionally using a verified client scope."""
+    tenant_id = laundry_id or resolve_laundry_id(current_user)
     try:
-        laundry_id = resolve_laundry_id(current_user)
         doc = await company_settings_collection.find_one(
-            scoped_query({"key": "main"}, laundry_id)
+            scoped_query({"key": "main"}, tenant_id)
         )
-    except Exception:
-        # A settings outage must not stop scanning. resolve_laundry_id can raise
-        # HTTPException on a bad session; the scan endpoint still validates the
-        # session itself, so defaults here are safe.
+    except PyMongoError as exc:
+        if strict:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Linen transition policy is temporarily unavailable",
+            ) from exc
         return {**normalize_policy(DEFAULT_RULES), "configured": False}
     if not doc or "linen_transition_rules" not in doc:
         return {**normalize_policy(DEFAULT_RULES), "configured": False}

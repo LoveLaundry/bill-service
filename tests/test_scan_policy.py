@@ -31,6 +31,7 @@ def hotel_user():
         (hotel_user(), "hotel"),
         (tenant_user("staff", LAUNDRY_A, "STAFF"), "laundry"),
         (platform_user("admin", LAUNDRY_A), "platform"),
+        ({"role": "LAUNDRY_AUDITOR", "laundry_id": LAUNDRY_A}, "unknown"),
         ({"user_name": "nobody"}, "unknown"),
     ],
 )
@@ -53,6 +54,21 @@ def test_hotel_cannot_drive_laundry_actions():
     assert err.value.status_code == 403
 
 
+def test_client_scope_takes_precedence_over_platform_claims():
+    principal = hotel_user()
+    principal.update(
+        role="PLATFORM_ADMIN",
+        platform_admin=True,
+        support_entry=True,
+        client_scope={"client_type": "HOTEL", "laundry_id": LAUNDRY_A},
+    )
+
+    assert scan_side(principal) == "hotel"
+    with pytest.raises(HTTPException) as err:
+        assert_scan_action_allowed(principal, "start_wash")
+    assert err.value.status_code == 403
+
+
 def test_laundry_cannot_drive_hotel_actions():
     laundry = tenant_user("staff", LAUNDRY_A, "STAFF")
     with pytest.raises(HTTPException) as err:
@@ -60,6 +76,15 @@ def test_laundry_cannot_drive_hotel_actions():
     assert err.value.status_code == 403
     assert "start_wash" in allowed_scan_actions(laundry)
     assert "mark_missing" in allowed_scan_actions(laundry)
+
+
+def test_unrecognized_tenant_role_cannot_scan():
+    principal = {"role": "LAUNDRY_AUDITOR", "laundry_id": LAUNDRY_A}
+
+    with pytest.raises(HTTPException) as err:
+        assert_scan_action_allowed(principal, "start_wash")
+
+    assert err.value.status_code == 403
 
 
 def test_platform_override_and_unknown_action():
