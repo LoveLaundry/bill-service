@@ -41,3 +41,15 @@ async def test_no_fabricated_reads_and_secrets_rejected():
     with pytest.raises(ValueError):
         await a.configure({"api_key": "x"})
     await a.configure({"power_dbm": 20})
+
+
+async def test_raw_occurred_at_preserved():
+    async def source(timeout: float):
+        return [{"epc": EPC1, "reader_id": "r", "occurred_at": "2026-12-08T12:34:56Z"}]
+
+    a = VendorNeutralHandheldAdapter(source, reader_id="r")
+    await a.connect()
+    await a.start()
+    reads = await a.read_tags()
+    assert reads[0].timestamp is not None
+    assert reads[0].timestamp.isoformat().startswith("2026-12-08T12:34:56")

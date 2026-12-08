@@ -74,6 +74,7 @@ class VendorNeutralHandheldAdapter(RfidReaderAdapter):
                 antenna=payload.get("antenna"),
                 rssi=payload.get("rssi"),
                 signal_strength=payload.get("signal_strength"),
+                timestamp=_parse_datetime(payload.get("timestamp") or payload.get("occurred_at")),
                 location=payload.get("location"),
             ))
         return out
@@ -83,3 +84,14 @@ class VendorNeutralHandheldAdapter(RfidReaderAdapter):
         forbidden = {"password", "secret", "token", "key"}
         if any(k.lower() in forbidden or k.lower().endswith("_key") for k in settings):
             raise ValueError("Secrets must not be passed through generic configuration")
+
+
+def _parse_datetime(value: Any):
+    if value is None:
+        return None
+    if isinstance(value, __import__("datetime").datetime):
+        return value
+    try:
+        return __import__("datetime").datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
