@@ -61,6 +61,24 @@ def _enc(doc: dict) -> dict:
     return encrypt_dict(doc, SENSITIVE_FIELDS)
 
 
+def _redact_undecryptable(doc: dict, sensitive_fields: list) -> dict:
+    """Fallback for documents whose DEK cannot be unwrapped (e.g. key rotation).
+
+    Never leak raw ciphertext envelopes to API clients — replace undecryptable
+    sensitive fields with None so consumers get a usable document shape instead
+    of ``{ciphertext, nonce, is_json}`` objects."""
+    cleaned = {
+        k: v
+        for k, v in doc.items()
+        if k != "encryption_metadata" and not k.endswith("_search")
+    }
+    for field in sensitive_fields:
+        value = cleaned.get(field)
+        if isinstance(value, dict) and "ciphertext" in value:
+            cleaned[field] = None
+    return cleaned
+
+
 def _dec(doc: dict) -> dict:
     """Decrypt a single shop bill document and normalize _id.
 
@@ -71,7 +89,7 @@ def _dec(doc: dict) -> dict:
     try:
         decrypted = decrypt_dict(doc, SENSITIVE_FIELDS)
     except (ValueError, KeyError):
-        decrypted = {k: v for k, v in doc.items() if k != "encryption_metadata" and not k.endswith("_search")}
+        decrypted = _redact_undecryptable(doc, SENSITIVE_FIELDS)
     if "_id" in decrypted:
         decrypted["id"] = str(decrypted["_id"])
         del decrypted["_id"]
@@ -88,7 +106,7 @@ def _dec_template(doc: dict) -> dict:
     try:
         decrypted = decrypt_dict(doc, TEMPLATE_SENSITIVE_FIELDS)
     except (ValueError, KeyError):
-        decrypted = {k: v for k, v in doc.items() if k != "encryption_metadata" and not k.endswith("_search")}
+        decrypted = _redact_undecryptable(doc, TEMPLATE_SENSITIVE_FIELDS)
     if "_id" in decrypted:
         decrypted["id"] = str(decrypted["_id"])
         del decrypted["_id"]
@@ -288,7 +306,7 @@ def _dec_legacy(doc: dict) -> dict:
     try:
         decrypted = decrypt_dict(doc, LEGACY_SENSITIVE_FIELDS)
     except (ValueError, KeyError):
-        decrypted = {k: v for k, v in doc.items() if k != "encryption_metadata" and not k.endswith("_search")}
+        decrypted = _redact_undecryptable(doc, LEGACY_SENSITIVE_FIELDS)
     if "_id" in decrypted:
         decrypted["id"] = str(decrypted["_id"])
         del decrypted["_id"]
