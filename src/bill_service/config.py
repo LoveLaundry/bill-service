@@ -55,6 +55,15 @@ class Settings(BaseSettings):
         default=None, validation_alias=AliasChoices("MONGODB_LOCAL_DB")
     )
 
+    # Provider-neutral selection. DB_TYPE may be mongodb/postgresql/mysql/
+    # sqlite/prisma; DB_*_URL are engine-neutral role aliases and the legacy
+    # MONGODB_*_URI names remain supported for Mongo deployments.
+    db_type: str | None = Field(default=None, validation_alias=AliasChoices("DB_TYPE"))
+    prisma_provider: str | None = Field(default=None, validation_alias=AliasChoices("PRISMA_PROVIDER"))
+    db_main_url: str | None = Field(default=None, validation_alias=AliasChoices("DB_MAIN_URL"))
+    db_secondary_url: str | None = Field(default=None, validation_alias=AliasChoices("DB_SECONDARY_URL"))
+    db_local_url: str | None = Field(default=None, validation_alias=AliasChoices("DB_LOCAL_URL"))
+
     # ─── Sync worker tuning ────────────────────────────────────────────────
     sync_retry_max_attempts: int = Field(default=5, validation_alias=AliasChoices("SYNC_RETRY_MAX_ATTEMPTS"))
     sync_retry_base_delay_seconds: int = Field(default=3, validation_alias=AliasChoices("SYNC_RETRY_BASE_DELAY_SECONDS"))
@@ -62,20 +71,36 @@ class Settings(BaseSettings):
     sync_enabled: bool = Field(default=True, validation_alias=AliasChoices("SYNC_ENABLED"))
 
     # ─── Resolved role databases ───────────────────────────────────────────
+    def database_type(self) -> str:
+        explicit = (self.db_type or "").strip().lower()
+        if explicit in {"mongo", "mongodb", "mongodb+srv"}:
+            return "mongodb"
+        if explicit in {"postgres", "postgresql", "mysql", "sqlite", "prisma"}:
+            return "sql"
+        uri = self.resolve_main_uri().lower()
+        if uri.startswith(("mongodb://", "mongodb+srv://")):
+            return "mongodb"
+        if uri.startswith(("postgres://", "postgresql://", "postgresql+", "postgres+", "mysql://", "mysql+", "sqlite://", "sqlite+", "file:")):
+            return "sql"
+        return "mongodb"
+
+    def is_mongodb(self) -> bool:
+        return self.database_type() == "mongodb"
+
     def resolve_main_uri(self) -> str:
-        return self.mongodb_main_uri or self.mongo_uri
+        return self.db_main_url or self.mongodb_main_uri or self.mongo_uri
 
     def resolve_main_db(self) -> str:
         return self.mongodb_main_db or self.mongo_db_name
 
     def resolve_secondary_uri(self) -> str:
-        return self.mongodb_secondary_uri or "mongodb://unconfigured"
+        return self.db_secondary_url or self.mongodb_secondary_uri or "mongodb://unconfigured"
 
     def resolve_secondary_db(self) -> str:
         return self.mongodb_secondary_db or f"{self.resolve_main_db()}_secondary"
 
     def resolve_local_uri(self) -> str:
-        return self.mongodb_local_uri or "mongodb://unconfigured"
+        return self.db_local_url or self.mongodb_local_uri or "mongodb://unconfigured"
 
     def resolve_local_db(self) -> str:
         return self.mongodb_local_db or f"{self.resolve_main_db()}_local"

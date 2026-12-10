@@ -1,35 +1,28 @@
+"""Role-aware database connection manager.
+
+Mongo roles keep independent Motor clients. SQL roles (Postgres/MySQL/SQLite,
+including Prisma-managed providers) use the JSON document store so existing
+collection-style code keeps working without a schema rewrite.
 """
-Three-database connection manager.
-
-Every database role (MAIN / SECONDARY / LOCAL) gets its own independent
-motor client. Business code must select a role explicitly — it is
-impossible to accidentally read the wrong database because each role
-exposes only its own collections.
-
-Roles:
-    MAIN      production source of truth
-    SECONDARY verification replica (written only by the sync worker)
-    LOCAL     admin-triggered replica
-"""
-
 from __future__ import annotations
 
 import asyncio
+from typing import Any
+
 import motor.motor_asyncio
 
 from ..config import settings
+from .document_store import AsyncSqlDocumentStore
 
-# Role names are the source of truth for database selection.
 ROLE_MAIN = "MAIN"
 ROLE_SECONDARY = "SECONDARY"
 ROLE_LOCAL = "LOCAL"
 
-_clients: dict[str, motor.motor_asyncio.AsyncIOMotorClient] = {}
-_databases: dict[str, motor.motor_asyncio.AsyncIOMotorDatabase] = {}
+_clients: dict[str, Any] = {}
+_databases: dict[str, Any] = {}
 
 
 def _resolve(role: str) -> tuple[str, str]:
-    """Return (uri, db_name) for the given role."""
     if role == ROLE_MAIN:
         return settings.resolve_main_uri(), settings.resolve_main_db()
     if role == ROLE_SECONDARY:
@@ -39,45 +32,57 @@ def _resolve(role: str) -> tuple[str, str]:
     raise ValueError(f"Unknown database role: {role}")
 
 
-def get_client(role: str) -> motor.motor_asyncio.AsyncIOMotorClient:
-    """Return the role-specific motor client, creating it once."""
+def _is_mongo_uri(uri: str) -> bool:
+    return uri.lower().startswith(("mongodb://", "mongodb+srv://"))
+
+
+def get_client(role: str) -> Any:
     role = role.upper()
     if role not in _clients:
         uri, _ = _resolve(role)
-        _clients[role] = motor.motor_asyncio.AsyncIOMotorClient(
-            uri,
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
-        )
+        if _is_mongo_uri(uri):
+            _clients[role] = motor.motor_asyncio.AsyncIOMotorClient(
+                uri,
+                serverSelectionTimeoutMS=5000,
+                connectTimeoutMS=5000,
+            )
+        else:
+            provider = (settings.prisma_provider or "").lower() or None
+            _clients[role] = AsyncSqlDocumentStore(uri, provider)
     return _clients[role]
 
 
-def get_database(role: str) -> motor.motor_asyncio.AsyncIOMotorDatabase:
-    """Return the role-specific database object. NEVER cross roles."""
+def get_database(role: str) -> Any:
     role = role.upper()
     if role not in _databases:
         uri, db_name = _resolve(role)
-        _databases[role] = motor.motor_asyncio.AsyncIOMotorDatabase(get_client(role), db_name)
+        client = get_client(role)
+        if _is_mongo_uri(uri):
+            _databases[role] = motor.motor_asyncio.AsyncIOMotorDatabase(client, db_name)
+        else:
+            _databases[role] = client[db_name]
     return _databases[role]
 
 
 async def ping(role: str) -> bool:
-    """Ping a database role. Returns True when reachable within 3 s."""
     try:
-        await asyncio.wait_for(
-            get_client(role).admin.command("ping"),
-            timeout=3.0,
-        )
+        client = get_client(role)
+        uri, _ = _resolve(role)
+        if not _is_mongo_uri(uri):
+            return await asyncio.wait_for(client.ping(), timeout=3.0)
+        await asyncio.wait_for(client.admin.command("ping"), timeout=3.0)
         return True
     except Exception:
         return False
 
 
 async def close_all() -> None:
-    """Close all role clients. Call on application shutdown."""
     for client in _clients.values():
         try:
-            client.close()
+            if hasattr(client, "dispose"):
+                await client.dispose()
+            elif hasattr(client, "close"):
+                client.close()
         except Exception:
             pass
     _clients.clear()
