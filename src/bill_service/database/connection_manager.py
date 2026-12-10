@@ -12,7 +12,7 @@ from typing import Any
 import motor.motor_asyncio
 
 from ..config import settings
-from .document_store import AsyncSqlDocumentStore
+from .document_store import AsyncSqlDocumentStore, derive_sql_role_url
 
 ROLE_MAIN = "MAIN"
 ROLE_SECONDARY = "SECONDARY"
@@ -22,7 +22,7 @@ _clients: dict[str, Any] = {}
 _databases: dict[str, Any] = {}
 
 
-def _resolve(role: str) -> tuple[str, str]:
+def _resolve_raw(role: str) -> tuple[str, str]:
     if role == ROLE_MAIN:
         return settings.resolve_main_uri(), settings.resolve_main_db()
     if role == ROLE_SECONDARY:
@@ -30,6 +30,18 @@ def _resolve(role: str) -> tuple[str, str]:
     if role == ROLE_LOCAL:
         return settings.resolve_local_uri(), settings.resolve_local_db()
     raise ValueError(f"Unknown database role: {role}")
+
+
+def _resolve(role: str) -> tuple[str, str]:
+    uri, db_name = _resolve_raw(role)
+    if role.upper() != ROLE_MAIN and uri == "mongodb://unconfigured":
+        main_uri, _ = _resolve_raw(ROLE_MAIN)
+        if not main_uri.lower().startswith(("mongodb://", "mongodb+srv://")):
+            suffix = "_secondary" if role.upper() == ROLE_SECONDARY else "_local"
+            uri = derive_sql_role_url(main_uri, suffix)
+            if db_name and not db_name.endswith(suffix):
+                db_name += suffix
+    return uri, db_name
 
 
 def _is_mongo_uri(uri: str) -> bool:

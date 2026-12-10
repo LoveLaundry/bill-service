@@ -48,6 +48,31 @@ def normalize_sql_url(url: str, provider: str | None = None) -> str:
     return u
 
 
+def derive_sql_role_url(url: str, suffix: str) -> str:
+    """Derive a sibling SQL database URL for SECONDARY/LOCAL roles."""
+    u = (url or "").strip()
+    low = u.lower()
+    if low.startswith("sqlite"):
+        base, sep, query = u.partition("?")
+        for ext in (".db", ".sqlite", ".sqlite3"):
+            if base.lower().endswith(ext):
+                stem = base[: -len(ext)]
+                return stem + suffix + ext + (sep + query if sep else "")
+        return base + suffix + (sep + query if sep else "")
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(u)
+        path = parts.path or ""
+        if path:
+            head, _, last = path.rpartition("/")
+            new_path = (head + "/" if head else "/") + last + suffix
+        else:
+            new_path = "/" + suffix.lstrip("_")
+        return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+    except Exception:
+        return u
+
+
 def _encode(value: Any) -> Any:
     if isinstance(value, ObjectId):
         return {"$oid": str(value)}
