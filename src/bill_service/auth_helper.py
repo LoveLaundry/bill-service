@@ -21,36 +21,50 @@ JWT_SECRET = _jwt_secret
 JWT_ALGORITHM = "HS256"
 
 # Deployments may give each service its own database, so client_accounts can be
-# absent here. USER_SERVICE_URL lets this service verify the live session
-# against user-service instead of failing every portal call with a 401.
-USER_SERVICE_URL = os.getenv("USER_SERVICE_URL", "http://localhost:8000").rstrip("/")
+# absent here — and JWT secrets can drift between services. USER_SERVICE_URL
+# (comma-separated) lets this service verify the live session against
+# user-service instead of failing every portal call with a 401. Known
+# deployments are tried as fallbacks so the fix works without new env config.
+_USER_SERVICE_DEFAULTS = (
+    "http://localhost:8000",
+    "https://love-laundry-user-service.vercel.app",
+)
 
 
-async def _remote_client_account(token: str, auth_id: str, laundry_id: str) -> dict | None:
-    """Ask user-service whether this client token is still valid.
+def _user_service_candidates() -> list[str]:
+    raw = os.getenv("USER_SERVICE_URL", "")
+    candidates = [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+    for fallback in _USER_SERVICE_DEFAULTS:
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return candidates
 
-    Returns a account-shaped dict (without a password hash) or None. The status
-    endpoint already re-reads the stored account, so a suspended login fails
-    there before it ever reaches this service.
-    """
-    url = f"{USER_SERVICE_URL}/client/auth/status"
 
-    def _get() -> dict:
+async def _remote_client_doc(token: str) -> dict | None:
+    """Fetch the live client account view from user-service, trying each
+    configured candidate base URL. Returns the ``client`` object or None."""
+
+    def _get(base: str) -> dict | None:
+        url = f"{base}/client/auth/status"
         request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.loads(response.read().decode())
+        with urllib.request.urlopen(request, timeout=4) as response:
+            data = json.loads(response.read().decode())
+        if not isinstance(data, dict):
+            return None
+        client = data.get("client")
+        return client if isinstance(client, dict) else (data if data.get("auth_id") else None)
 
-    try:
-        data = await asyncio.to_thread(_get)
-    except Exception:
-        return None
-    client = data.get("client") if isinstance(data, dict) and isinstance(data.get("client"), dict) else data
-    if not isinstance(client, dict):
-        return None
-    if str(client.get("auth_id") or "") != auth_id:
-        return None
-    if str(client.get("laundry_id") or "").strip().lower() != laundry_id:
-        return None
+    for base in _user_service_candidates():
+        try:
+            client = await asyncio.to_thread(_get, base)
+        except Exception:
+            continue
+        if isinstance(client, dict) and client.get("auth_id"):
+            return client
+    return None
+
+
+def _remote_account(client: dict) -> dict:
     return {
         "laundry_id": client.get("laundry_id"),
         "auth_id": client.get("auth_id"),
@@ -62,6 +76,74 @@ async def _remote_client_account(token: str, auth_id: str, laundry_id: str) -> d
         "hotel_id": client.get("hotel_id"),
         "shop_id": client.get("shop_id"),
     }
+
+
+async def _remote_client_account(token: str, auth_id: str, laundry_id: str) -> dict | None:
+    """Ask user-service whether this client token is still valid.
+
+    Returns an account-shaped dict (without a password hash) or None. The
+    status endpoint already re-reads the stored account, so a suspended login
+    fails there before it ever reaches this service.
+    """
+    client = await _remote_client_doc(token)
+    if not client:
+        return None
+    if str(client.get("auth_id") or "") != auth_id:
+        return None
+    if str(client.get("laundry_id") or "").strip().lower() != laundry_id:
+        return None
+    return _remote_account(client)
+
+
+def _unverified_claims(token: str) -> dict:
+    """Peek at JWT claims without verifying the signature.
+
+    Only used to route a token whose signature this service cannot check to
+    the remote verifier; the remote call is the actual authority.
+    """
+    try:
+        claims = jwt.decode(token, options={"verify_signature": False})
+        return claims if isinstance(claims, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _remote_client_session(token: str) -> tuple[dict, dict] | None:
+    """Full remote verification for tokens this service cannot validate
+    locally (e.g. a JWT_SECRET that drifted between deployments).
+
+    Returns ``(payload, account)`` or None. The payload is rebuilt from the
+    user-service response, never from the unverified token claims.
+    """
+    claims = _unverified_claims(token)
+    if claims.get("token_kind") != "client":
+        return None
+    scope = claims.get("client_scope") or {}
+    auth_id = str(claims.get("auth_id") or "")
+    laundry_id = str(scope.get("laundry_id") or "").strip().lower()
+    if not auth_id or not laundry_id:
+        return None
+    account = await _remote_client_account(token, auth_id, laundry_id)
+    if not account:
+        return None
+    client_type = str(account.get("client_type") or "HOTEL").strip().upper()
+    client_name = str(account.get("client_name") or "").strip()
+    payload = {
+        "user_id": str(account.get("id") or ""),
+        "auth_id": account.get("auth_id"),
+        "user_name": account.get("user_name"),
+        "role": str(account.get("role_id") or "").upper(),
+        "platform_admin": False,
+        "token_kind": "client",
+        "client_scope": {
+            "laundry_id": str(account.get("laundry_id") or "").strip().lower(),
+            "client_name": client_name,
+            "client_type": client_type,
+            "hotel_id": account.get("hotel_id") or None,
+            "shop_id": account.get("shop_id") or None,
+        },
+    }
+    return payload, account
 CLIENT_ROLE_ALLOWLIST = {
     "HOTEL": frozenset({"HOTEL_ADMIN", "HOTEL_MANAGER", "HOTEL_STAFF"}),
     "SHOP": frozenset({"SHOP_ADMIN", "SHOP_MANAGER", "SHOP_STAFF"}),
@@ -111,7 +193,18 @@ def get_current_user(credentials=Security(security)) -> dict:
 
 async def get_current_client(credentials=Security(security)) -> dict:
     """Resolve a live hotel/shop account without granting staff access."""
-    payload = verify_token(credentials.credentials)
+    token = credentials.credentials
+    remote_account = None
+    try:
+        payload = verify_token(token)
+    except HTTPException:
+        # The signature check failed — most often a JWT_SECRET that drifted
+        # between deployments. A client token can still be proven live by
+        # asking user-service, which owns the account store.
+        remote = await _remote_client_session(token)
+        if remote is None:
+            raise
+        payload, remote_account = remote
     scope = payload.get("client_scope")
     if (
         payload.get("token_kind") != "client"
@@ -146,7 +239,9 @@ async def get_current_client(credentials=Security(security)) -> dict:
             detail="Client account verification is temporarily unavailable",
         ) from exc
 
-    if not account:
+    if remote_account is not None:
+        account = remote_account
+    elif not account:
         # Separate-database deployments keep client_accounts in user-service's
         # store. Verify the session remotely before declaring it dead.
         account = await _remote_client_account(
