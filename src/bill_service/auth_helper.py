@@ -1,4 +1,7 @@
+import asyncio
+import json
 import os
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, Security, status
 from fastapi.security import HTTPBearer
@@ -16,6 +19,49 @@ if not _jwt_secret:
     raise RuntimeError("FATAL: JWT_SECRET environment variable is not set. Refusing to start.")
 JWT_SECRET = _jwt_secret
 JWT_ALGORITHM = "HS256"
+
+# Deployments may give each service its own database, so client_accounts can be
+# absent here. USER_SERVICE_URL lets this service verify the live session
+# against user-service instead of failing every portal call with a 401.
+USER_SERVICE_URL = os.getenv("USER_SERVICE_URL", "http://localhost:8000").rstrip("/")
+
+
+async def _remote_client_account(token: str, auth_id: str, laundry_id: str) -> dict | None:
+    """Ask user-service whether this client token is still valid.
+
+    Returns a account-shaped dict (without a password hash) or None. The status
+    endpoint already re-reads the stored account, so a suspended login fails
+    there before it ever reaches this service.
+    """
+    url = f"{USER_SERVICE_URL}/client/auth/status"
+
+    def _get() -> dict:
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode())
+
+    try:
+        data = await asyncio.to_thread(_get)
+    except Exception:
+        return None
+    client = data.get("client") if isinstance(data, dict) and isinstance(data.get("client"), dict) else data
+    if not isinstance(client, dict):
+        return None
+    if str(client.get("auth_id") or "") != auth_id:
+        return None
+    if str(client.get("laundry_id") or "").strip().lower() != laundry_id:
+        return None
+    return {
+        "laundry_id": client.get("laundry_id"),
+        "auth_id": client.get("auth_id"),
+        "client_name": client.get("client_name"),
+        "client_type": client.get("client_type") or "HOTEL",
+        "role_id": client.get("role_id"),
+        "status": client.get("status"),
+        "user_name": client.get("user_name"),
+        "hotel_id": client.get("hotel_id"),
+        "shop_id": client.get("shop_id"),
+    }
 CLIENT_ROLE_ALLOWLIST = {
     "HOTEL": frozenset({"HOTEL_ADMIN", "HOTEL_MANAGER", "HOTEL_STAFF"}),
     "SHOP": frozenset({"SHOP_ADMIN", "SHOP_MANAGER", "SHOP_STAFF"}),
@@ -100,6 +146,12 @@ async def get_current_client(credentials=Security(security)) -> dict:
             detail="Client account verification is temporarily unavailable",
         ) from exc
 
+    if not account:
+        # Separate-database deployments keep client_accounts in user-service's
+        # store. Verify the session remotely before declaring it dead.
+        account = await _remote_client_account(
+            credentials.credentials, auth_id, laundry_id
+        )
     if not account:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
