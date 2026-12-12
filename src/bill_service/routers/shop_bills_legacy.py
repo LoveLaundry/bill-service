@@ -19,7 +19,7 @@ from ..tenancy import assert_same_laundry, resolve_laundry_id, scoped_query
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, Query, status
 from typing import Optional
-from .shop_bill_common import BILL_NUMBER_CHARS, LEGACY_SENSITIVE_FIELDS, router
+from .shop_bill_common import BILL_NUMBER_CHARS, LEGACY_SENSITIVE_FIELDS, _redact_undecryptable, router
 
 
 def _enc_legacy(doc: dict) -> dict:
@@ -32,7 +32,7 @@ def _dec_legacy(doc: dict) -> dict:
     try:
         decrypted = decrypt_dict(doc, LEGACY_SENSITIVE_FIELDS)
     except (ValueError, KeyError):
-        decrypted = {k: v for k, v in doc.items() if k != "encryption_metadata" and not k.endswith("_search")}
+        decrypted = _redact_undecryptable(doc, LEGACY_SENSITIVE_FIELDS)
     if "_id" in decrypted:
         decrypted["id"] = str(decrypted["_id"])
         del decrypted["_id"]
