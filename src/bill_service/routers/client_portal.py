@@ -20,13 +20,14 @@ scans. Shop order writes live in ``client_shop_orders``.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Security
 from bson import ObjectId
+from pydantic import BaseModel, Field
 
-from ..app_time import month_bounds, today as business_today
+from ..app_time import day_end, day_start, month_bounds, parse_day, today as business_today
 from ..money import money
 from ..auth_helper import get_current_client
 from ..crypto_helper import decrypt_dict, get_search_token
@@ -34,6 +35,8 @@ from ..database.main_db import (
     bills_collection,
     deliveries_collection,
     gatepasses_collection,
+    invoice_disputes_collection,
+    payments_collection,
     shop_bills_collection,
 )
 from ..services import quotation_links
@@ -184,6 +187,70 @@ def _object_id(value: str) -> ObjectId:
         raise HTTPException(status_code=404, detail="Not found")
 
 
+# ── List filtering: server-side search, date range and sort ──────────────────
+
+PAYMENT_SENSITIVE = ["client_name", "notes"]
+
+
+def _date_range(field: str, date_from: Optional[str], date_to: Optional[str]) -> dict:
+    # Bounds must be datetimes — pymongo cannot encode bare ``date`` objects.
+    # LKT day bounds match how the staff routers filter the same collections.
+    # Direct (non-ASGI) calls hand us the ``Query`` sentinel for omitted
+    # params; treat anything that is not a string as absent.
+    if not isinstance(date_from, str):
+        date_from = None
+    if not isinstance(date_to, str):
+        date_to = None
+    try:
+        start = parse_day(date_from.strip()) if date_from else None
+        end = parse_day(date_to.strip()) if date_to else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date: expected YYYY-MM-DD")
+    clause: Dict[str, Any] = {}
+    if start is not None:
+        clause["$gte"] = day_start(start)
+    if end is not None:
+        clause["$lte"] = day_end(end)
+    return {field: clause} if clause else {}
+
+
+def _sort_clause(
+    sort: Optional[str],
+    order: Optional[str],
+    allowed: Dict[str, str],
+    default_field: str,
+) -> List[tuple]:
+    """Whitelist-driven sort; unknown keys fall back to the default."""
+    sort = sort if isinstance(sort, str) else ""
+    order = order if isinstance(order, str) else ""
+    direction = 1 if order.strip().lower() == "asc" else -1
+    field = allowed.get(sort.strip().lower(), default_field)
+    return [(field, direction)]
+
+
+def _portal_search(q: Optional[str], clauses) -> dict:
+    """Free-text filter. Encrypted fields can only match via their
+    deterministic search token (exact client name); plaintext fields get a
+    case-insensitive regex.
+
+    Returns ``{"$or": [...]}`` — callers MUST merge it with ``_and`` because
+    the scoped query may itself carry ``$or``/``$and`` keys."""
+    term = q.strip() if isinstance(q, str) else ""
+    if not term:
+        return {}
+    return {"$or": clauses(term)}
+
+
+def _and(*clauses: dict) -> dict:
+    """Merge filter clauses without ever dropping a tenant-scope operator."""
+    parts = [c for c in clauses if c]
+    if not parts:
+        return {}
+    if len(parts) == 1:
+        return parts[0]
+    return {"$and": parts}
+
+
 @router.get("/summary")
 async def portal_summary(
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -252,9 +319,21 @@ async def portal_summary(
     }
 
 
+GATEPASS_SORTABLE = {
+    "receiving_date": "receiving_date",
+    "gate_pass_number": "gate_pass_number",
+    "status": "status",
+}
+
+
 @router.get("/gate-passes")
 async def portal_gate_passes(
     status: str | None = Query(None),
+    q: str | None = Query(None, max_length=120),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    sort: str | None = Query(None),
+    order: str | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -262,11 +341,22 @@ async def portal_gate_passes(
     query = await _client_query(scope)
     if status:
         query = {**query, "status": status.strip().upper()}
+    query = _and(
+        query,
+        _date_range("receiving_date", date_from, date_to),
+        _portal_search(
+            q,
+            lambda term: [
+                {"gate_pass_number": {"$regex": term, "$options": "i"}},
+                {"client_name_search": get_search_token(term)},
+            ],
+        ),
+    )
 
     total = await gatepasses_collection.count_documents(query)
     cursor = (
         gatepasses_collection.find(query)
-        .sort("receiving_date", -1)
+        .sort(_sort_clause(sort, order, GATEPASS_SORTABLE, "receiving_date"))
         .skip(skip)
         .limit(limit)
     )
@@ -292,9 +382,21 @@ async def portal_gate_passes(
     return {"total": total, "skip": skip, "limit": limit, "items": items}
 
 
+DELIVERY_SORTABLE = {
+    "delivery_date": "delivery_date",
+    "status": "status",
+    "delivered_by": "delivered_by",
+}
+
+
 @router.get("/deliveries")
 async def portal_deliveries(
     status: str | None = Query(None),
+    q: str | None = Query(None, max_length=120),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    sort: str | None = Query(None),
+    order: str | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -302,11 +404,22 @@ async def portal_deliveries(
     query = await _client_query(scope)
     if status:
         query = {**query, "status": status.strip().upper()}
+    query = _and(
+        query,
+        _date_range("delivery_date", date_from, date_to),
+        _portal_search(
+            q,
+            lambda term: [
+                {"gate_pass_id": {"$regex": term, "$options": "i"}},
+                {"client_name_search": get_search_token(term)},
+            ],
+        ),
+    )
 
     total = await deliveries_collection.count_documents(query)
     cursor = (
         deliveries_collection.find(query)
-        .sort("delivery_date", -1)
+        .sort(_sort_clause(sort, order, DELIVERY_SORTABLE, "delivery_date"))
         .skip(skip)
         .limit(limit)
     )
@@ -331,9 +444,23 @@ async def portal_deliveries(
     return {"total": total, "skip": skip, "limit": limit, "items": items}
 
 
+BILL_SORTABLE = {
+    "created_at": "created_at",
+    "grand_total": "grand_total",
+    "paid_amount": "paid_amount",
+    "payment_status": "payment_status",
+    "manual_bill_number": "manual_bill_number",
+}
+
+
 @router.get("/bills")
 async def portal_bills(
     payment_status: str | None = Query(None),
+    q: str | None = Query(None, max_length=120),
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    sort: str | None = Query(None),
+    order: str | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -341,9 +468,25 @@ async def portal_bills(
     query = await _client_query(scope)
     if payment_status:
         query = {**query, "payment_status": payment_status.strip().upper()}
+    query = _and(
+        query,
+        _date_range("created_at", date_from, date_to),
+        _portal_search(
+            q,
+            lambda term: [
+                {"manual_bill_number": {"$regex": term, "$options": "i"}},
+                {"client_name_search": get_search_token(term)},
+            ],
+        ),
+    )
 
     total = await bills_collection.count_documents(query)
-    cursor = bills_collection.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    cursor = (
+        bills_collection.find(query)
+        .sort(_sort_clause(sort, order, BILL_SORTABLE, "created_at"))
+        .skip(skip)
+        .limit(limit)
+    )
 
     items: List[dict] = []
     async for doc in cursor:
@@ -392,6 +535,28 @@ async def portal_bill_detail(
     grand = _money(decrypted.get("grand_total"))
     paid = _money(decrypted.get("paid_amount"))
 
+    payments: List[dict] = []
+    payment_cursor = (
+        payments_collection.find(
+            _and(await _client_query(scope), {"bill_id": bill_id})
+        )
+        .sort("payment_date", -1)
+        .limit(200)
+    )
+    async for pay in payment_cursor:
+        clean_pay = decrypt_dict(pay, PAYMENT_SENSITIVE)
+        payments.append(
+            {
+                "id": str(clean_pay.get("_id") or ""),
+                "amount": _money(clean_pay.get("amount")),
+                "payment_date": _stamp(clean_pay.get("payment_date")),
+                "payment_method": clean_pay.get("payment_method"),
+                "reference": clean_pay.get("reference"),
+                "status": clean_pay.get("status"),
+                "notes": clean_pay.get("notes"),
+            }
+        )
+
     return {
         "id": str(decrypted.get("_id") or ""),
         "manual_bill_number": decrypted.get("manual_bill_number"),
@@ -411,6 +576,7 @@ async def portal_bill_detail(
         "balance": _money(grand - paid),
         "payment_status": decrypted.get("payment_status"),
         "notes": decrypted.get("notes"),
+        "payments": payments,
     }
 
 
@@ -473,22 +639,47 @@ async def shop_summary(scope: Dict[str, str] = Security(resolve_shop_scope)) -> 
     }
 
 
+SHOP_BILL_SORTABLE = {
+    "created_at": "created_at",
+    "grand_total": "grand_total",
+    "payment_status": "payment_status",
+    "status": "status",
+    "bill_number": "bill_number",
+}
+
+
 @router.get("/shop/bills")
 async def shop_bills(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     status: Optional[str] = Query(None),
+    q: Optional[str] = Query(None, max_length=120),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    sort: Optional[str] = Query(None),
+    order: Optional[str] = Query(None),
     scope: Dict[str, str] = Security(resolve_shop_scope),
 ) -> dict:
     """This shop's bills, newest first."""
     query = await _client_query(scope)
     if status:
         query = {**query, "payment_status": status.strip().upper()}
+    query = _and(
+        query,
+        _date_range("created_at", date_from, date_to),
+        _portal_search(
+            q,
+            lambda term: [
+                {"bill_number": {"$regex": term, "$options": "i"}},
+                {"client_name_search": get_search_token(term)},
+            ],
+        ),
+    )
 
     total = await shop_bills_collection.count_documents(query)
     cursor = (
         shop_bills_collection.find(query, SHOP_BILL_PROJECTION)
-        .sort("created_at", -1)
+        .sort(_sort_clause(sort, order, SHOP_BILL_SORTABLE, "created_at"))
         .skip(offset)
         .limit(limit)
     )
@@ -541,3 +732,175 @@ async def shop_bill_detail(
         "status": clean.get("status"),
         "notes": clean.get("notes"),
     }
+
+# ── Client notifications ─────────────────────────────────────────────────────
+# Derived, read-only feed: outstanding invoices, gate passes ready for
+# delivery and deliveries in transit. Everything is scoped by the same
+# _client_query used by the list endpoints, so a hotel only ever sees its own.
+
+
+@router.get("/notifications")
+async def portal_notifications(
+    limit: int = Query(50, ge=1, le=200),
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    query = await _client_query(scope)
+    notices: List[dict] = []
+
+    bill_cursor = bills_collection.find(
+        _and(query, {"payment_status": {"$in": list(OUTSTANDING_STATUSES)}}),
+        {"manual_bill_number": 1, "grand_total": 1, "paid_amount": 1,
+         "payment_status": 1, "created_at": 1},
+    ).sort("created_at", -1).limit(limit)
+    async for doc in bill_cursor:
+        grand = _money(doc.get("grand_total"))
+        paid = _money(doc.get("paid_amount"))
+        notices.append({
+            "type": "invoice_outstanding",
+            "ref_id": str(doc.get("_id") or ""),
+            "title": f"Invoice {doc.get('manual_bill_number') or ''} has a balance".strip(),
+            "detail": f"{_money(grand - paid):,.2f} LKR outstanding",
+            "amount": _money(grand - paid),
+            "created_at": _stamp(doc.get("created_at")),
+        })
+
+    gp_cursor = gatepasses_collection.find(
+        _and(query, {"status": "READY_FOR_DELIVERY"}),
+        {"gate_pass_number": 1, "receiving_date": 1, "status": 1},
+    ).sort("receiving_date", -1).limit(limit)
+    async for doc in gp_cursor:
+        notices.append({
+            "type": "ready_for_delivery",
+            "ref_id": str(doc.get("_id") or ""),
+            "title": f"Gate pass {doc.get('gate_pass_number') or ''} is ready".strip(),
+            "detail": "Your laundry is ready for delivery",
+            "created_at": _stamp(doc.get("receiving_date")),
+        })
+
+    del_cursor = deliveries_collection.find(
+        _and(query, {"status": "OUT_FOR_DELIVERY"}),
+        {"delivery_date": 1, "status": 1, "delivered_by": 1},
+    ).sort("delivery_date", -1).limit(limit)
+    async for doc in del_cursor:
+        notices.append({
+            "type": "out_for_delivery",
+            "ref_id": str(doc.get("_id") or ""),
+            "title": "Delivery is on its way",
+            "detail": f"Delivered by {doc.get('delivered_by') or 'the laundry'}",
+            "created_at": _stamp(doc.get("delivery_date")),
+        })
+
+    notices.sort(key=lambda n: str(n.get("created_at") or ""), reverse=True)
+    return {"total": len(notices), "items": notices[:limit]}
+
+
+# ── Invoice disputes ─────────────────────────────────────────────────────────
+# A hotel can flag an invoice it believes is wrong. The dispute is scoped to
+# the client exactly like every other portal read: creation verifies the bill
+# belongs to the session's hotel before anything is written.
+
+DISPUTE_OPEN_STATUSES = ("OPEN", "UNDER_REVIEW")
+
+
+class InvoiceDisputeCreate(BaseModel):
+    reason: str = Field(min_length=3, max_length=120)
+    details: Optional[str] = Field(None, max_length=4000)
+    amount: Optional[float] = Field(None, ge=0)
+
+
+def _serialize_dispute(doc: dict) -> dict:
+    return {
+        "id": str(doc.get("_id") or ""),
+        "bill_id": doc.get("bill_id"),
+        "manual_bill_number": doc.get("manual_bill_number"),
+        "reason": doc.get("reason"),
+        "details": doc.get("details"),
+        "amount": _money(doc.get("amount")) if doc.get("amount") is not None else None,
+        "status": doc.get("status"),
+        "resolution_note": doc.get("resolution_note"),
+        "created_at": _stamp(doc.get("created_at")),
+        "updated_at": _stamp(doc.get("updated_at")),
+    }
+
+
+@router.post("/bills/{bill_id}/dispute", status_code=201)
+async def create_invoice_dispute(
+    bill_id: str,
+    payload: InvoiceDisputeCreate,
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    try:
+        oid = ObjectId(bill_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    bill = await bills_collection.find_one(
+        {**(await _client_query(scope)), "_id": oid}
+    )
+    if not bill:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    existing = await invoice_disputes_collection.find_one(
+        _and(
+            await _client_query(scope),
+            {"bill_id": bill_id, "status": {"$in": list(DISPUTE_OPEN_STATUSES)}},
+        )
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="An open dispute already exists for this invoice")
+
+    now = datetime.now(timezone.utc)
+    doc = {
+        "laundry_id": scope["laundry_id"],
+        "client_name": scope["client_name"],
+        "client_name_search": get_search_token(scope["client_name"]),
+        "client_type": scope.get("client_type"),
+        "hotel_id": scope.get("hotel_id"),
+        "bill_id": bill_id,
+        "manual_bill_number": bill.get("manual_bill_number"),
+        "reason": payload.reason.strip(),
+        "details": payload.details,
+        "amount": payload.amount,
+        "status": "OPEN",
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = await invoice_disputes_collection.insert_one(doc)
+    doc["_id"] = result.inserted_id
+    return _serialize_dispute(doc)
+
+
+@router.get("/disputes")
+async def list_invoice_disputes(
+    status: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    query = await _client_query(scope)
+    if status:
+        query = _and(query, {"status": status.strip().upper()})
+
+    total = await invoice_disputes_collection.count_documents(query)
+    cursor = (
+        invoice_disputes_collection.find(query)
+        .sort("created_at", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+    items = [_serialize_dispute(doc) async for doc in cursor]
+    return {"total": total, "skip": skip, "limit": limit, "items": items}
+
+
+@router.get("/disputes/{dispute_id}")
+async def get_invoice_dispute(
+    dispute_id: str,
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    oid = _object_id(dispute_id)
+    doc = await invoice_disputes_collection.find_one(
+        _and(await _client_query(scope), {"_id": oid})
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="Dispute not found")
+    return _serialize_dispute(doc)

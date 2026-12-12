@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from bill_service.crypto_helper import encrypt_dict, get_search_token
 from bill_service.database import main_db
-from bill_service.routers import client_portal
+from bill_service.routers import client_portal, linen_identity
 from bill_service.routers.client_portal import (
     BILL_SENSITIVE,
     DELIVERY_SENSITIVE,
@@ -344,3 +344,323 @@ async def test_linked_quotation_reveals_legacy_records_without_hotel_id(mocked_d
 
     assert [item["gate_pass_number"] for item in gate_passes["items"]] == ["GP-QUOTED"]
     assert [item["manual_bill_number"] for item in bills["items"]] == ["B-QUOTED"]
+
+
+# ── payments inside bill detail ──────────────────────────────────────────────
+
+PAYMENT_FIELDS = ["client_name", "notes"]
+
+
+async def seed_payment(
+    mocked_db,
+    *,
+    bill_id,
+    hotel,
+    laundry=LAUNDRY,
+    amount=100.0,
+    number=None,
+):
+    doc = {
+        "laundry_id": laundry,
+        "bill_id": str(bill_id),
+        "client_name": hotel,
+        "client_name_search": get_search_token(hotel),
+        "amount": amount,
+        "payment_method": "CARD",
+        "payment_date": _now(),
+        "reference": number or "REF-1",
+        "notes": "",
+        "created_at": _now(),
+    }
+    encrypted = encrypt_dict(doc, PAYMENT_FIELDS)
+    result = await main_db.payments_collection.insert_one(encrypted)
+    return result.inserted_id
+
+
+async def test_bill_detail_includes_payment_history(mocked_db):
+    bill_id = await seed_bill(mocked_db, hotel=HOTEL_A, grand=500, paid=200, status="PARTIALLY_PAID")
+    await seed_payment(mocked_db, bill_id=bill_id, hotel=HOTEL_A, amount=200)
+    # A payment on another hotel's bill must never appear here.
+    other_bill = await seed_bill(mocked_db, hotel=HOTEL_B, grand=50, status="PENDING")
+    await seed_payment(mocked_db, bill_id=other_bill, hotel=HOTEL_B, amount=50)
+
+    detail = await client_portal.portal_bill_detail(
+        bill_id=str(bill_id), scope=resolve_client_scope(client_session())
+    )
+
+    assert len(detail["payments"]) == 1
+    assert detail["payments"][0]["amount"] == 200.0
+    assert detail["payments"][0]["payment_method"] == "CARD"
+
+
+async def test_bill_detail_without_payments_returns_empty_list(mocked_db):
+    bill_id = await seed_bill(mocked_db, hotel=HOTEL_A, number="B-NOPAY")
+    detail = await client_portal.portal_bill_detail(
+        bill_id=str(bill_id), scope=resolve_client_scope(client_session())
+    )
+    assert detail["payments"] == []
+
+
+# ── server-side search / date range / sort ───────────────────────────────────
+
+async def test_bills_list_search_and_sort(mocked_db):
+    old = await seed_bill(
+        mocked_db, hotel=HOTEL_A, grand=100, number="B-ALPHA",
+        created=datetime(2026, 1, 10, tzinfo=timezone.utc),
+    )
+    new = await seed_bill(
+        mocked_db, hotel=HOTEL_A, grand=300, number="B-BETA",
+        created=datetime(2026, 3, 10, tzinfo=timezone.utc),
+    )
+    await seed_bill(mocked_db, hotel=HOTEL_B, grand=999, number="B-ALPHA-FOREIGN")
+
+    scope = resolve_client_scope(client_session())
+
+    by_number = await client_portal.portal_bills(
+        payment_status=None, q="B-BETA", date_from=None, date_to=None,
+        sort=None, order=None, skip=0, limit=50, scope=scope,
+    )
+    assert [i["manual_bill_number"] for i in by_number["items"]] == ["B-BETA"]
+
+    by_date = await client_portal.portal_bills(
+        payment_status=None, q=None, date_from="2026-02-01", date_to="2026-12-31",
+        sort=None, order=None, skip=0, limit=50, scope=scope,
+    )
+    assert [i["manual_bill_number"] for i in by_date["items"]] == ["B-BETA"]
+
+    ascending = await client_portal.portal_bills(
+        payment_status=None, q=None, date_from=None, date_to=None,
+        sort="grand_total", order="asc", skip=0, limit=50, scope=scope,
+    )
+    assert [i["grand_total"] for i in ascending["items"]] == [100.0, 300.0]
+    assert old and new  # silence unused
+
+
+async def test_gate_passes_date_range_and_sort(mocked_db):
+    await seed_gate_pass(
+        mocked_db, hotel=HOTEL_A, number="GP-OLD",
+        status="RECEIVED",
+    )
+    doc = {
+        "laundry_id": LAUNDRY,
+        "gate_pass_number": "GP-NEW",
+        "client_name": HOTEL_A,
+        "client_name_search": get_search_token(HOTEL_A),
+        "receiving_date": datetime(2026, 6, 1, tzinfo=timezone.utc),
+        "received_by": "Driver",
+        "status": "PROCESSING",
+        "items": [],
+        "notes": "",
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    await main_db.gatepasses_collection.insert_one(encrypt_dict(doc, GP_SENSITIVE))
+
+    scope = resolve_client_scope(client_session())
+    result = await client_portal.portal_gate_passes(
+        status=None, q=None, date_from="2026-05-01", date_to="2026-12-31",
+        sort="receiving_date", order="desc", skip=0, limit=50, scope=scope,
+    )
+    assert [i["gate_pass_number"] for i in result["items"]] == ["GP-NEW"]
+
+
+async def test_deliveries_search_and_sort(mocked_db):
+    await seed_delivery(mocked_db, hotel=HOTEL_A, status="DELIVERED")
+    await seed_delivery(mocked_db, hotel=HOTEL_B, status="OUT_FOR_DELIVERY")
+
+    scope = resolve_client_scope(client_session())
+    result = await client_portal.portal_deliveries(
+        status="DELIVERED", q=None, date_from=None, date_to=None,
+        sort="delivery_date", order="desc", skip=0, limit=50, scope=scope,
+    )
+    assert result["total"] == 1
+    assert result["items"][0]["status"] == "DELIVERED"
+
+
+async def test_invalid_date_filter_is_a_400_not_a_500(mocked_db):
+    scope = resolve_client_scope(client_session())
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.portal_bills(
+            payment_status=None, q=None, date_from="not-a-date", date_to=None,
+            sort=None, order=None, skip=0, limit=50, scope=scope,
+        )
+    assert excinfo.value.status_code == 400
+
+
+# ── notifications ────────────────────────────────────────────────────────────
+
+async def test_notifications_cover_outstanding_ready_and_transit(mocked_db):
+    await seed_bill(mocked_db, hotel=HOTEL_A, grand=400, paid=0, status="PENDING", number="B-OUT")
+    await seed_gate_pass(mocked_db, hotel=HOTEL_A, status="READY_FOR_DELIVERY", number="GP-RDY")
+    await seed_delivery(mocked_db, hotel=HOTEL_A, status="OUT_FOR_DELIVERY")
+    # Foreign hotel activity must not leak into the feed.
+    await seed_bill(mocked_db, hotel=HOTEL_B, grand=900, status="PENDING", number="B-FOREIGN")
+    await seed_delivery(mocked_db, hotel=HOTEL_B, status="OUT_FOR_DELIVERY")
+
+    result = await client_portal.portal_notifications(
+        limit=50, scope=resolve_client_scope(client_session())
+    )
+
+    types = {n["type"] for n in result["items"]}
+    assert types == {"invoice_outstanding", "ready_for_delivery", "out_for_delivery"}
+    assert all("FOREIGN" not in (n.get("title") or "") for n in result["items"])
+
+
+async def test_notifications_empty_when_nothing_is_pending(mocked_db):
+    await seed_bill(mocked_db, hotel=HOTEL_A, grand=100, status="PAID", number="B-PAID")
+    result = await client_portal.portal_notifications(
+        limit=50, scope=resolve_client_scope(client_session())
+    )
+    assert result["items"] == []
+
+
+# ── invoice disputes ─────────────────────────────────────────────────────────
+
+def _dispute(reason="Amount looks wrong", amount=None):
+    return client_portal.InvoiceDisputeCreate(reason=reason, details=None, amount=amount)
+
+
+async def test_dispute_can_be_created_on_own_invoice(mocked_db):
+    bill_id = await seed_bill(mocked_db, hotel=HOTEL_A, number="B-DISP")
+    scope = resolve_client_scope(client_session())
+
+    created = await client_portal.create_invoice_dispute(
+        bill_id=str(bill_id), payload=_dispute(amount=50.0), scope=scope
+    )
+
+    assert created["status"] == "OPEN"
+    assert created["bill_id"] == str(bill_id)
+    assert created["manual_bill_number"] == "B-DISP"
+    assert created["amount"] == 50.0
+
+
+async def test_dispute_on_foreign_invoice_is_404(mocked_db):
+    foreign_id = await seed_bill(mocked_db, hotel=HOTEL_B, number="B-SECRET")
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.create_invoice_dispute(
+            bill_id=str(foreign_id), payload=_dispute(), scope=resolve_client_scope(client_session())
+        )
+    assert excinfo.value.status_code == 404
+
+
+async def test_second_open_dispute_on_same_invoice_is_409(mocked_db):
+    bill_id = await seed_bill(mocked_db, hotel=HOTEL_A, number="B-DUP")
+    scope = resolve_client_scope(client_session())
+    await client_portal.create_invoice_dispute(
+        bill_id=str(bill_id), payload=_dispute(), scope=scope
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.create_invoice_dispute(
+            bill_id=str(bill_id), payload=_dispute("Different reason"), scope=scope
+        )
+    assert excinfo.value.status_code == 409
+
+
+async def test_dispute_list_is_scoped_to_the_hotel(mocked_db):
+    own = await seed_bill(mocked_db, hotel=HOTEL_A, number="B-OWN")
+    foreign = await seed_bill(mocked_db, hotel=HOTEL_B, number="B-FGN")
+    scope = resolve_client_scope(client_session())
+    await client_portal.create_invoice_dispute(bill_id=str(own), payload=_dispute(), scope=scope)
+    await client_portal.create_invoice_dispute(
+        bill_id=str(foreign), payload=_dispute(), scope=resolve_client_scope(client_session(hotel=HOTEL_B))
+    )
+
+    result = await client_portal.list_invoice_disputes(
+        status=None, skip=0, limit=50, scope=scope
+    )
+    assert result["total"] == 1
+    assert result["items"][0]["manual_bill_number"] == "B-OWN"
+
+
+async def test_dispute_status_filter_and_detail(mocked_db):
+    bill_id = await seed_bill(mocked_db, hotel=HOTEL_A, number="B-STAT")
+    scope = resolve_client_scope(client_session())
+    created = await client_portal.create_invoice_dispute(
+        bill_id=str(bill_id), payload=_dispute(), scope=scope
+    )
+
+    open_only = await client_portal.list_invoice_disputes(
+        status="OPEN", skip=0, limit=50, scope=scope
+    )
+    assert open_only["total"] == 1
+
+    resolved_only = await client_portal.list_invoice_disputes(
+        status="RESOLVED", skip=0, limit=50, scope=scope
+    )
+    assert resolved_only["total"] == 0
+
+    detail = await client_portal.get_invoice_dispute(
+        dispute_id=created["id"], scope=scope
+    )
+    assert detail["id"] == created["id"]
+    assert detail["reason"] == "Amount looks wrong"
+
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.get_invoice_dispute(
+            dispute_id="000000000000000000000000", scope=scope
+        )
+    assert excinfo.value.status_code == 404
+
+
+# ── public linen identity + QR ────────────────────────────────────────────────
+
+async def _seed_linen(mocked_db, linen_id="LL-0001", hotel=HOTEL_A):
+    doc = {
+        "linen_id": linen_id,
+        "item_type": "Sheet",
+        "category": "Bed",
+        "hotel_id": "grand-hotel",
+        "status": "IN_STOCK",
+        "laundry_id": LAUNDRY,
+    }
+    await main_db.linens_collection.insert_one(doc)
+
+
+async def test_linen_identity_returns_minimal_public_payload(mocked_db):
+    await _seed_linen(mocked_db)
+    payload = await linen_identity.linen_identity("ll-0001")
+    assert payload["linen_id"] == "LL-0001"
+    assert payload["item_type"] == "Sheet"
+    assert payload["status"] == "IN_STOCK"
+    # Public endpoint: no client names or operational internals.
+    assert "client_name" not in payload
+    assert "notes" not in payload
+
+
+async def test_linen_identity_unknown_tag_is_404(mocked_db):
+    with pytest.raises(HTTPException) as excinfo:
+        await linen_identity.linen_identity("NOPE-404")
+    assert excinfo.value.status_code == 404
+
+
+async def test_linen_identity_qr_svg(mocked_db):
+    await _seed_linen(mocked_db)
+
+    class _Req:
+        base_url = "https://api.lovelaundry.lk/"
+
+    response = await linen_identity.linen_identity_qr("LL-0001", _Req())
+    assert response.media_type == "image/svg+xml"
+    assert b"<svg" in response.body
+
+
+def test_identity_url_uses_configured_base_url(monkeypatch):
+    monkeypatch.setenv("PUBLIC_IDENTITY_BASE_URL", "https://identity.lovelaundry.lk")
+
+    class _Req:
+        base_url = "https://api.lovelaundry.lk/"
+
+    assert linen_identity._identity_url(_Req(), "LL-0001") == (
+        "https://identity.lovelaundry.lk/api/i/LL-0001"
+    )
+
+
+def test_identity_url_falls_back_to_request_base(monkeypatch):
+    monkeypatch.delenv("PUBLIC_IDENTITY_BASE_URL", raising=False)
+
+    class _Req:
+        base_url = "https://api.lovelaundry.lk/"
+
+    assert linen_identity._identity_url(_Req(), "LL-0001") == (
+        "https://api.lovelaundry.lk/api/i/LL-0001"
+    )

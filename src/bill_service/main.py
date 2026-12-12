@@ -15,6 +15,7 @@ from .linen_live import router as linen_live_router
 from .routers.client_portal import router as client_portal_router
 from .routers.client_shop_orders import router as client_shop_orders_router
 from .routers.cron import router as cron_router
+from .routers.linen_identity import router as linen_identity_router
 from .routers.deliveries import router as deliveries_router
 from .routers.events import router as events_router
 from .routers.dispatch import router as dispatch_router
@@ -147,6 +148,7 @@ app.include_router(client_portal_router)
 app.include_router(client_shop_orders_router)
 app.include_router(admin_database_router)
 app.include_router(cron_router)
+app.include_router(linen_identity_router)
 
 _sync_task: asyncio.Task | None = None
 

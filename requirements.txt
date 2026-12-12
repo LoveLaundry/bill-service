@@ -10,3 +10,4 @@ uvicorn>=0.30.0
 starlette>=0.41.0
 sentry-sdk>=1.40.0
 openpyxl>=3.1.0
+qrcode>=8.0

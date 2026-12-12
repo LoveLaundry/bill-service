@@ -45,6 +45,8 @@ client_accounts_collection: AsyncIOMotorCollection = _db.get_collection("client_
 # scanner reads the admin-defined linen transition policy from here so the
 # single source of truth stays in Company Settings.
 company_settings_collection: AsyncIOMotorCollection = _db.get_collection("company_settings")
+# Client-raised invoice disputes (client portal writes, staff reads).
+invoice_disputes_collection: AsyncIOMotorCollection = _db.get_collection("invoice_disputes")
 
 # Sync infrastructure collections live alongside business data in MAIN.
 sync_status_collection: AsyncIOMotorCollection = _db.get_collection("sync_status")
@@ -123,6 +125,13 @@ async def ensure_indexes():
         await loyalty_collection.drop_index("client_name_search_1")
     except Exception:
         logger.warning("non-fatal error suppressed", exc_info=True)
+
+    # Invoice disputes indexes
+    await invoice_disputes_collection.create_index("bill_id")
+    await invoice_disputes_collection.create_index("laundry_id")
+    await invoice_disputes_collection.create_index("client_name_search")
+    await invoice_disputes_collection.create_index("status")
+    await invoice_disputes_collection.create_index("created_at")
 
     # Audit logs indexes
     await audit_collection.create_index("timestamp")
