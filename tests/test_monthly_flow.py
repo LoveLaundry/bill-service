@@ -27,7 +27,7 @@ from bill_service.models import (
 )
 from bill_service.routers import bills as bills_router
 from bill_service.routers import monthly as m
-from bill_service.routers import shop_bills as shop_bills_router
+from bill_service.routers import shop_bill_common, shop_bills as shop_bills_router
 from bill_service.routers.deliveries import activate_delivery, pending_gatepasses
 from bill_service.routers.gatepasses import update_gate_pass_status
 from bill_service.services import manual_references
@@ -205,7 +205,7 @@ async def test_shop_bill_generator_avoids_reserved_monthly_references(
     )
     candidates = iter([list("2" * 8), list("3" * 8)])
     monkeypatch.setattr(
-        shop_bills_router.random, "choices", lambda _chars, k: next(candidates)
+        shop_bill_common.random, "choices", lambda _chars, k: next(candidates)
     )
 
     assert await shop_bills_router._generate_bill_number() == "SB-33333333"
