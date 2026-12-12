@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -8,6 +9,8 @@ from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import loyalty_collection
 from ..models import LoyaltyAccount, LoyaltyAdjust, loyalty_tier
 from ..router_utils import log_audit
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/loyalty", tags=["loyalty"])
 
@@ -40,7 +43,7 @@ async def list_loyalty(
         try:
             results.append(_serialize(doc))
         except HTTPException:
-            pass
+            logger.debug("skipping undecryptable loyalty document", exc_info=True)
     return results
 
 

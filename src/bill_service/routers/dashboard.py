@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 import csv
@@ -6,6 +7,8 @@ import io
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+
+logger = logging.getLogger(__name__)
 
 from ..app_time import UTC, add_months, day_bounds, lkt, month_start, today
 from ..money import money
@@ -449,35 +452,35 @@ async def get_client_summary(
         try:
             gps.append(_decrypt_gp(d))
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     deliveries = []
     async for d in del_cursor:
         try:
             deliveries.append(_decrypt_del(d))
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     bills = []
     async for d in bill_cursor:
         try:
             bills.append(_decrypt_bill(d))
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     payments = []
     async for d in pay_cursor:
         try:
             payments.append(_decrypt_pay(d))
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     shop_bills = []
     async for d in sb_cursor:
         try:
             shop_bills.append(_decrypt_shop_bill(d))
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     # Compute stats
     total_received = 0
@@ -816,7 +819,7 @@ async def get_item_wise_report(current_user: dict = Depends(require_capability("
                     items_map[name]["mismatch_count"] += 1
                 items_map[name]["clients"].add(gp.get("client_name", ""))
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     for doc in del_docs:
         try:
@@ -826,7 +829,7 @@ async def get_item_wise_report(current_user: dict = Depends(require_capability("
                 if name in items_map:
                     items_map[name]["total_delivered"] += item.get("quantity", 0)
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     # Gate passes completed via catch-up mark-delivered count as fully delivered.
     # Only add the un-recorded remainder per item so recorded deliveries on the
@@ -850,7 +853,7 @@ async def get_item_wise_report(current_user: dict = Depends(require_capability("
                 if name in items_map and extra > 0:
                     items_map[name]["total_delivered"] += extra
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     # Add returned items — returned by client, need re-sending
     returned_global = _flatten_returned_by_name(returned_by_gp)
@@ -936,7 +939,7 @@ async def get_gatepass_wise_report(
                 }
             )
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     return results
 
@@ -967,7 +970,7 @@ async def get_billing_report(
             if bill.get("payment_status") != "PAID":
                 pending_amount += bill.get("outstanding_amount", 0.0)
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     return {
         "total_sales": money(total_sales),

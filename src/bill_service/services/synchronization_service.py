@@ -248,7 +248,7 @@ async def attempt_job(job: dict) -> None:
         try:
             await heartbeat
         except asyncio.CancelledError:
-            pass
+            logger.debug("non-fatal error suppressed", exc_info=True)
 
 
 async def queue_depth() -> int:

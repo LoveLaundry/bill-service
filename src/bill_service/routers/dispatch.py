@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from typing import List, Optional
 from bson import ObjectId
@@ -15,6 +16,8 @@ from ..repositories.main_repository import bump_version, enqueue_delete, enqueue
 from ..services.verification_service import attach_verification_to
 from ..app_time import wall_clock
 from ..models import DispatchCreate, DispatchUpdate, DispatchModel, DispatchOptimize
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/dispatch", tags=["dispatch"])
 
@@ -158,7 +161,7 @@ async def list_dispatch_jobs(
                 await attach_verification_to("dispatch", doc["_id"], serialized)
             )
         except HTTPException:
-            pass
+            logger.debug("skipping undecryptable dispatch document", exc_info=True)
     return results
 
 
@@ -293,7 +296,7 @@ async def optimize_route(
         try:
             jobs.append(_serialize(doc))
         except HTTPException:
-            pass
+            logger.debug("skipping undecryptable dispatch job", exc_info=True)
 
     if not jobs:
         return {"order": [], "stops": []}

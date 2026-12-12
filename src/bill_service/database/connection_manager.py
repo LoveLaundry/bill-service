@@ -13,6 +13,9 @@ Roles:
 """
 
 from __future__ import annotations
+import logging
+
+logger = logging.getLogger(__name__)
 
 import asyncio
 import motor.motor_asyncio
@@ -79,6 +82,6 @@ async def close_all() -> None:
         try:
             client.close()
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
     _clients.clear()
     _databases.clear()

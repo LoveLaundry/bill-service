@@ -1,10 +1,13 @@
 import csv
+import logging
 import io
 import random
 import re
 from uuid import uuid4
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
+
+logger = logging.getLogger(__name__)
 
 from bson import ObjectId
 from bson.errors import InvalidId
@@ -2116,7 +2119,7 @@ async def dashboard_summary(
                     month_count += 1
                     month_revenue += gt
             except TypeError:
-                pass
+                logger.debug("non-fatal error suppressed", exc_info=True)
 
     outstanding = 0.0
     overdue_count = 0

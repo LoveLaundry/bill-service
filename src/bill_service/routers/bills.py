@@ -961,7 +961,7 @@ async def list_bills(
                 serialized = await _attach_receiving_date(doc, serialized)
                 docs.append(await attach_verification_to("bill", doc["_id"], serialized))
             except HTTPException:
-                pass
+                logger.debug("non-fatal error suppressed", exc_info=True)
 
         return {"items": docs, "total": total}
 
@@ -1011,7 +1011,7 @@ async def list_bills(
             serialized = await _attach_receiving_date(doc, serialized)
             docs.append(await attach_verification_to("bill", doc["_id"], serialized))
         except HTTPException:
-            pass
+            logger.debug("non-fatal error suppressed", exc_info=True)
 
     return {"items": docs, "total": total}
 
@@ -1088,7 +1088,7 @@ async def get_unbilled_gatepasses(
                         qty = item.get("quantity", 0)
                         billed_items[item_name] = billed_items.get(item_name, 0) + qty
                 except Exception:
-                    pass
+                    logger.warning("non-fatal error suppressed", exc_info=True)
 
             # Calculate unbilled quantities on the received basis
             unbilled_items = []
@@ -1150,7 +1150,7 @@ async def get_unbilled_gatepasses(
                 })
 
         except Exception:
-            pass
+            logger.warning("non-fatal error suppressed", exc_info=True)
 
     return unbilled_gatepasses
 
@@ -1190,7 +1190,7 @@ async def list_all_payments(
             serialized = _serialize_payment(doc)
             results.append(await attach_verification_to("payment", doc["_id"], serialized))
         except HTTPException:
-            pass
+            logger.debug("non-fatal error suppressed", exc_info=True)
     return results
 
 
@@ -1641,7 +1641,7 @@ async def list_payments_for_bill(
             serialized = _serialize_payment(doc)
             results.append(await attach_verification_to("payment", doc["_id"], serialized))
         except HTTPException:
-            pass
+            logger.debug("non-fatal error suppressed", exc_info=True)
     return results
 
 

@@ -130,6 +130,55 @@ async def test_gate_pass_stamps_the_resolved_hotel_link(mocked_db, monkeypatch):
     assert stored["client_name"]["ciphertext"], "legacy client_name must stay encrypted"
 
 
+async def test_gate_pass_creation_writes_canonical_audit_entry(mocked_db, monkeypatch):
+    """0007 audit log: gate-pass creation must go through the canonical
+    log_audit writer — canonical + legacy keys, trimmed/non-blank actor,
+    laundry stamp, details and created_at — not a legacy-only direct insert."""
+    monkeypatch.setattr(
+        gate_pass_records,
+        "_quotation_price_snapshot",
+        AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(
+        quotation_links,
+        "active_hotel_id_for_quotation",
+        AsyncMock(return_value="grand-hotel"),
+    )
+
+    # A present-but-blank auth_id claim must never be written as a blank actor.
+    user = {**_user(), "auth_id": "   "}
+    created = await gate_pass_records.create_gate_pass_record(
+        GatePassCreate(
+            gate_pass_number="GP-AUDIT-1",
+            client_name="Audit Walk In",
+            receiving_date=datetime(2026, 11, 1, 8, tzinfo=timezone.utc),
+            received_by="Tester",
+            items=[
+                GatePassItem(
+                    item_name="Sheet",
+                    client_qty=1,
+                    received_qty=1,
+                )
+            ],
+        ),
+        user,
+        laundry_id=LAUNDRY,
+    )
+
+    audit = await mocked_db["audit_collection"].find_one(
+        {"entity_id": created["id"], "action": "RECEIVING_CREATE"}
+    )
+    assert audit is not None
+    assert audit["auth_id"] == "system"
+    assert audit["user_id"] == "system"
+    assert audit["entity_type"] == "gatepass"
+    assert audit["entity"] == "gatepass"
+    assert audit["laundry_id"] == LAUNDRY
+    assert audit["details"] == {"gate_pass_number": "GP-AUDIT-1", "status": "RECEIVED"}
+    assert audit.get("timestamp") is not None
+    assert audit.get("created_at") is not None
+
+
 async def test_bill_persists_effective_quotation_and_hotel_link(mocked_db, monkeypatch):
     quotation_id = str(ObjectId())
     monkeypatch.setattr(

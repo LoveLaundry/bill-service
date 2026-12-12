@@ -234,7 +234,7 @@ async def list_gate_passes(
             serialized = _serialize(doc)
             results.append(await attach_verification_to("gatepass", doc["_id"], serialized))
         except HTTPException:
-            pass  # skip if decryption fails
+            logger.debug("skipping undecryptable gatepass document", exc_info=True)
     return results
 
 

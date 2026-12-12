@@ -5,9 +5,13 @@ All normal application reads and writes MUST go through these
 collections. Never read or write the Secondary/Local databases
 from business logic.
 """
+import logging
+
 from motor.motor_asyncio import AsyncIOMotorCollection
 
 from .connection_manager import ROLE_MAIN, get_database
+
+logger = logging.getLogger(__name__)
 
 _db = get_database(ROLE_MAIN)
 
@@ -116,7 +120,7 @@ async def ensure_indexes():
     try:
         await loyalty_collection.drop_index("client_name_search_1")
     except Exception:
-        pass
+        logger.warning("non-fatal error suppressed", exc_info=True)
 
     # Audit logs indexes
     await audit_collection.create_index("timestamp")

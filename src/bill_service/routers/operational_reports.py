@@ -1,8 +1,11 @@
 """Reports derived from confirmed monthly-operation receiving entries."""
+import logging
 import calendar
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -260,7 +263,7 @@ def _build_gatepass_report(
             try:
                 gp = decrypt_dict(gp, ["client_name", "items", "notes"])
             except Exception:
-                pass
+                logger.warning("non-fatal error suppressed", exc_info=True)
         client_name = (gp.get("client_name") or "Unknown").strip() or "Unknown"
         hotel_key = _normalized(client_name)
         gp_id = str(gp.get("_id") or gp.get("id") or "")

@@ -142,8 +142,14 @@ async def shutdown_event():
         try:
             await _sync_task
         except (asyncio.CancelledError, Exception):
-            pass
+            logger.debug("non-fatal error suppressed", exc_info=True)
         _sync_task = None
+    try:
+        from .router_utils import flush_pending_audits
+
+        await flush_pending_audits()
+    except Exception:
+        logger.exception("Failed to flush pending audit entries on shutdown")
     await close_all()
 
 

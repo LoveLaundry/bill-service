@@ -258,12 +258,102 @@ async def test_log_audit_writes_canonical_and_alias_fields(mocked_db):
     assert doc["entity"] == "shop_bill"
     assert doc.get("created_at") is not None
 
+@pytest.mark.parametrize("raw_actor", ["", "   ", None])
+async def test_log_audit_never_writes_blank_actor(mocked_db, raw_actor):
+    """0006 actor attribution: blank/missing auth_id is recorded as 'system',
+    matching the ``.get("auth_id", "system")`` default callers intend."""
+    from bill_service.router_utils import log_audit
+
+    ok = await log_audit(raw_actor, "X", "shop_bill", "blank-actor")
+    assert ok is True
+    doc = await mocked_db["audit_collection"].find_one({"entity_id": "blank-actor"})
+    assert doc is not None
+    assert doc["auth_id"] == "system"
+    assert doc["user_id"] == "system"
+
+
+async def test_log_audit_trims_actor(mocked_db):
+    from bill_service.router_utils import log_audit
+
+    await log_audit("  u-9  ", "X", "shop_bill", "trim-actor")
+    doc = await mocked_db["audit_collection"].find_one({"entity_id": "trim-actor"})
+    assert doc is not None
+    assert doc["auth_id"] == "u-9"
+    assert doc["user_id"] == "u-9"
+
+
 async def test_log_audit_stamps_laundry_id(mocked_db):
     from bill_service.router_utils import log_audit
 
     await log_audit("u-1", "X", "shop_bill", "1", laundry_id="acme")
     doc = await mocked_db["audit_collection"].find_one({"entity_id": "1"})
     assert doc["laundry_id"] == "acme"
+
+
+@pytest.mark.parametrize(
+    "action,entity_type,entity_id",
+    [
+        ("", "shop_bill", "blank-action"),
+        ("   ", "shop_bill", "blank-action"),
+        (None, "shop_bill", "blank-action"),
+        ("X", "", "blank-type"),
+        ("X", "  ", "blank-type"),
+        ("X", "shop_bill", ""),
+        ("X", "shop_bill", "   "),
+        ("X", "shop_bill", None),
+    ],
+)
+async def test_log_audit_refuses_blank_identifying_fields(mocked_db, action, entity_type, entity_id):
+    """0007 audit log: action/entity_type/entity_id are the minimum
+    identifying fields — a blank one writes nothing and returns False
+    (observable) instead of persisting an unattributable row."""
+    from bill_service.router_utils import log_audit
+
+    ok = await log_audit("u-1", action, entity_type, entity_id, {"reason": "x"})
+    assert ok is False
+    assert await mocked_db["audit_collection"].find_one({"entity_id": entity_id}) is None
+
+
+async def test_log_audit_trims_identifying_fields_and_laundry(mocked_db):
+    """0007 audit log: identifying fields and the tenant stamp are stored
+    trimmed, in both the canonical keys and their legacy aliases."""
+    from bill_service.router_utils import log_audit
+
+    ok = await log_audit(
+        "  u-7  ", "  BILL_VOID ", "  shop_bill ", "  trimmed-1  ",
+        {"reason": "x"}, laundry_id="  acme  ",
+    )
+    assert ok is True
+    doc = await mocked_db["audit_collection"].find_one({"entity_id": "trimmed-1"})
+    assert doc is not None
+    assert doc["action"] == "BILL_VOID"
+    assert doc["entity_type"] == "shop_bill"
+    assert doc["entity"] == "shop_bill"
+    assert doc["laundry_id"] == "acme"
+    assert doc["auth_id"] == "u-7"
+
+
+async def test_log_audit_blank_laundry_id_is_not_stamped(mocked_db):
+    """0007 audit log: a whitespace tenant must never be stamped, or
+    _audit_visible would key visibility on a tenant that does not exist."""
+    from bill_service.router_utils import log_audit
+
+    ok = await log_audit("u-1", "X", "shop_bill", "no-laundry", laundry_id="   ")
+    assert ok is True
+    doc = await mocked_db["audit_collection"].find_one({"entity_id": "no-laundry"})
+    assert doc is not None
+    assert "laundry_id" not in doc
+
+
+async def test_log_audit_preserves_non_dict_details_under_value(mocked_db):
+    """0007 audit log: off-schema details are preserved, not dropped."""
+    from bill_service.router_utils import log_audit
+
+    ok = await log_audit("u-1", "X", "shop_bill", "odd-details", "plain-note")
+    assert ok is True
+    doc = await mocked_db["audit_collection"].find_one({"entity_id": "odd-details"})
+    assert doc is not None
+    assert doc["details"] == {"value": "plain-note"}
 
 
 async def test_log_audit_returns_false_on_failure():
@@ -326,3 +416,63 @@ def test_capability_import_is_generator_free():
     dep = require_capability("bill:read")
     assert callable(dep)
     assert not inspect.isgeneratorfunction(dep)
+
+
+# ---------------------------------------------------------------------------
+# Audit fallback buffer (Phase 3.14): DB is primary, bounded memory is fallback
+# ---------------------------------------------------------------------------
+async def test_log_audit_failure_is_buffered_and_flush_retries(mocked_db):
+    """A failed audit insert returns False, buffers the entry, and
+    flush_pending_audits() persists it once the DB recovers."""
+    import asyncio
+    from bill_service import router_utils
+
+    inner = mocked_db["audit_collection"]
+
+    class Flaky:
+        def __init__(self):
+            self.fail = True
+
+        async def insert_one(self, doc):
+            if self.fail:
+                raise RuntimeError("db down")
+            return await inner.insert_one(doc)
+
+    coll = Flaky()
+    router_utils._audit_fallback.clear()
+    try:
+        ok = await router_utils.log_audit("u-1", "X", "shop_bill", "fb-1", audit_collection=coll)
+        assert ok is False
+        assert len(router_utils._audit_fallback) == 1
+
+        # Let the scheduled retry run while the DB is still down.
+        await asyncio.sleep(0.6)
+        assert len(router_utils._audit_fallback) == 1
+
+        coll.fail = False
+        written = await router_utils.flush_pending_audits()
+        assert written == 1
+        assert len(router_utils._audit_fallback) == 0
+        doc = await inner.find_one({"entity_id": "fb-1"})
+        assert doc is not None and doc["action"] == "X"
+    finally:
+        router_utils._audit_fallback.clear()
+
+
+async def test_flush_pending_audits_rebuffers_on_failure(mocked_db):
+    """If the DB is still down at flush time the entry stays buffered
+    (bounded) instead of being dropped."""
+    from bill_service import router_utils
+
+    class Boom:
+        async def insert_one(self, _):
+            raise RuntimeError("still down")
+
+    router_utils._audit_fallback.clear()
+    try:
+        await router_utils.log_audit("u-1", "X", "shop_bill", "fb-2", audit_collection=Boom())
+        written = await router_utils.flush_pending_audits()
+        assert written == 0
+        assert len(router_utils._audit_fallback) == 1
+    finally:
+        router_utils._audit_fallback.clear()

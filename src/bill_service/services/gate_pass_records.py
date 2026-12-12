@@ -15,7 +15,7 @@ from bson import ObjectId
 
 from ..app_time import wall_clock
 from ..crypto_helper import decrypt_dict, encrypt_dict
-from ..database.main_db import audit_collection, gatepasses_collection
+from ..database.main_db import gatepasses_collection
 from ..repositories.main_repository import bump_version, enqueue_sync
 from ..services.transaction_events import (
     build_item_delta,
@@ -219,13 +219,19 @@ async def create_gate_pass_record(
         },
     )
 
-    await audit_collection.insert_one(
-        {
-            "user_id": user.get("auth_id", "system"),
-            "action": "RECEIVING_CREATE",
-            "entity": "gatepass",
-            "entity_id": serialized["id"],
-            "timestamp": datetime.now(timezone.utc),
-        }
+    # 0007 audit log: one writer, one schema — see router_utils.log_audit.
+    # The previous direct insert wrote only the legacy aliases, with no
+    # laundry stamp and no blank-actor normalisation, so tenant-scoped
+    # readers could not attribute this row the way they attribute every
+    # other audit row written through the canonical writer.
+    from ..router_utils import log_audit as canonical_log_audit
+
+    await canonical_log_audit(
+        user.get("auth_id", "system"),
+        "RECEIVING_CREATE",
+        "gatepass",
+        serialized["id"],
+        {"gate_pass_number": payload.gate_pass_number, "status": status},
+        laundry_id=laundry_id,
     )
     return serialized

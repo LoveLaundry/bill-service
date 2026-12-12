@@ -12,8 +12,11 @@ Balances are always derived from current state by
 adjustments — and every line is validated against the availability of the
 specific pass it names before it is accepted.
 """
+import logging
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 from bson import ObjectId
 from bson.errors import InvalidId
@@ -1155,7 +1158,7 @@ async def list_deliveries(
                 if gp_id not in all_source_ids:
                     all_source_ids.append(gp_id)
         except HTTPException:
-            pass
+            logger.debug("non-fatal error suppressed", exc_info=True)
 
     # Attach each source gate pass's canonical balance totals to every row.
     #
