@@ -1,0 +1,310 @@
+"""Shared helpers, constants and router(s) for `linens`.
+
+Split from `linens.py`; feature modules import from here and
+`linens.py` re-exports attributes via ``__getattr__``.
+"""
+import re
+from ..crypto_helper import get_search_token
+from ..database.main_db import linen_tag_sequences_collection, linens_collection
+from ..live_clock import bump_live_clock
+from ..models import LinenTransition, LinenTransitionGroup
+from ..scan_policy import allowed_scan_actions
+from ..services.tag_identity import is_valid_structured_id, item_code, owner_code, structured_linen_id
+from ..tenancy import assert_same_laundry, resolve_laundry_id, scoped_query
+from bson import ObjectId
+from bson.errors import InvalidId
+from fastapi import APIRouter, HTTPException
+from typing import Optional
+
+
+router = APIRouter(prefix="/linens", tags=["linens"])
+
+router = APIRouter(prefix="/linens", tags=["linens"])
+client_router = APIRouter(prefix="/client-portal", tags=["client-portal"])
+
+
+# Scanner clients still call the older `/linen/items/...` vocabulary. This
+# alias reuses the canonical handlers below; it defines no second lifecycle.
+compat_router = APIRouter(prefix="/linen", tags=["linen-compat"])
+
+
+# User-supplied search terms are substring lookups, never expressions. Interpolating
+# them into `$regex` directly allowed callers to inject their own pattern (`.*`
+# returned the whole collection) and to trigger catastrophic backtracking, which
+# pins the Mongo matcher. Escape the metacharacters and cap the length instead.
+MAX_SEARCH_LENGTH = 100
+
+
+def _search_pattern(term: Optional[str]) -> str:
+    """Return a literal, length-bounded Mongo `$regex` body."""
+    if term is None:
+        return ""
+    return re.escape(str(term)[:MAX_SEARCH_LENGTH])
+
+
+async def _next_structured_sequence(scope_key: str, start_number: int) -> int:
+    """Advance one tenant/item/hotel counter, seeding it with ``start_number``."""
+
+    requested = max(1, int(start_number or 1))
+    existing = await linen_tag_sequences_collection.find_one({"scope_key": scope_key})
+    if existing is None:
+        # Seed explicitly, then increment. Combining `$inc` with `$setOnInsert`
+        # is order-dependent across Mongo implementations and issued one number
+        # too early in mongomock.
+        await linen_tag_sequences_collection.insert_one(
+            {"scope_key": scope_key, "value": requested - 1}
+        )
+        result = await linen_tag_sequences_collection.find_one_and_update(
+            {"scope_key": scope_key},
+            {"$inc": {"value": 1}},
+            return_document=True,
+        )
+    else:
+        current = int(existing.get("value") or 0)
+        if requested > current + 1:
+            await linen_tag_sequences_collection.update_one(
+                {"scope_key": scope_key}, {"$set": {"value": requested - 1}}
+            )
+        result = await linen_tag_sequences_collection.find_one_and_update(
+            {"scope_key": scope_key},
+            {"$inc": {"value": 1}, "$set": {"scope_key": scope_key}},
+            return_document=True,
+        )
+    return int((result or {}).get("value") or requested)
+
+
+def _structured_scope(
+    *, laundry_id: str, category: str, item_type: str, hotel_code: str, hotel_id: str = ""
+) -> tuple[str, str, str]:
+    """Return (scope_key, normalized owner code, item code)."""
+
+    try:
+        code = owner_code(hotel_code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    item = item_code(category, item_type)
+    # Include the registry id when present: two hotels sharing a short code must
+    # never share a sequence. Laundry scoping keeps tenants isolated as well.
+    owner_key = str(hotel_id or code).strip() or code
+    return f"{laundry_id}|{item}|{owner_key}", code, item
+
+
+def _structured_id(category: str, item_type: str, code: str, sequence: int) -> str:
+    try:
+        return structured_linen_id(category, item_type, code, sequence)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _serialize(doc: dict) -> dict:
+    doc["id"] = str(doc["_id"])
+    del doc["_id"]
+    return doc
+
+
+def _parse_object_id(linen_id: str) -> ObjectId:
+    try:
+        return ObjectId(linen_id)
+    except InvalidId:
+        raise HTTPException(status_code=400, detail="Invalid linen document ID")
+
+
+def _hotel_linen_query(scope: dict, query: dict | None = None) -> dict:
+    """Scope hotel linen by registry identity, with name-only legacy fallback."""
+    name_filter = {"client_name_search": get_search_token(scope["client_name"])}
+    legacy_hotel = {
+        "$and": [
+            name_filter,
+            {"$or": [{"hotel_id": {"$exists": False}}, {"hotel_id": None}]},
+        ]
+    }
+    hotel_id = scope.get("hotel_id")
+    owner_filter = (
+        {"$or": [{"hotel_id": hotel_id}, legacy_hotel]}
+        if hotel_id
+        else legacy_hotel
+    )
+    filters = [owner_filter]
+    if query:
+        filters.append(dict(query))
+    return scoped_query({"$and": filters}, scope["laundry_id"])
+
+
+async def _hotel_linen_by_code(code: str, scope: dict) -> tuple[dict, dict]:
+    linen_code = str(code or "").strip().upper()
+    if not is_valid_structured_id(linen_code):
+        raise HTTPException(status_code=400, detail="Unsupported tag code format")
+    query = _hotel_linen_query(scope, {"linen_id": linen_code})
+    doc = await linens_collection.find_one(query)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Linen not found")
+    return doc, query
+
+
+async def _owned_linen(oid, current_user: dict, label: str = "Linen not found"):
+    """Fetch a linen doc iff it belongs to the caller's laundry."""
+    laundry_id = resolve_laundry_id(current_user)
+    doc = await linens_collection.find_one({"_id": oid})
+    assert_same_laundry(doc, laundry_id, "Linen")
+    if not doc:
+        raise HTTPException(status_code=404, detail=label)
+    return laundry_id, doc
+
+
+async def _note_change(laundry_id: str, reason: str) -> None:
+    """Advance the live clock so other sessions refetch this laundry's linen."""
+    await bump_live_clock(laundry_id, reason)
+
+
+async def _log_audit(
+    user_id: str,
+    action: str,
+    entity: str,
+    entity_id: str,
+    laundry_id: str | None = None,
+    details: dict | None = None,
+):
+    # One writer, one schema — see router_utils.log_audit.
+    from ..router_utils import log_audit as canonical_log_audit
+    return await canonical_log_audit(
+        user_id,
+        action,
+        entity,
+        entity_id,
+        details=details,
+        laundry_id=laundry_id,
+    )
+
+
+def _linen_state_filter(doc: dict) -> dict:
+    """Match the exact state read before a scan to prevent stale transitions."""
+    state_filter = {
+        "status": doc["status"] if "status" in doc else {"$exists": False},
+        "updated_at": doc["updated_at"] if "updated_at" in doc else {"$exists": False},
+    }
+    return state_filter
+
+
+# --- Scan action contract ---
+# The single definition of what a scan action does. It used to be re-typed
+# inline inside `scan_linen` and `bulk_scan_linens`, where the two copies could
+# drift apart without anything noticing. `GET /linens/transitions` publishes it
+# so no client has to keep a third copy.
+ACTION_STATUS_MAP: dict = {
+    "collect": "COLLECTED",
+    # Hotel-side outbound scan: same custody step and status as `collect`, but
+    # kept in the catalogue so scanners can submit the named action they show.
+    "linen_out": "COLLECTED",
+    "receive": "AT_LAUNDRY",
+    "start_wash": "WASHING",
+    "complete_wash": "DRYING",
+    "press": "PRESSING",
+    "ready": "READY",
+    "deliver": "DELIVERED",
+    "mark_missing": "MISSING",
+    "mark_damaged": "DAMAGED",
+    "retire": "RETIRED",
+}
+
+
+# Which side of the HOTEL -> LAUNDRY -> HOTEL cycle performs each action.
+# Derived from the operational meaning of the existing statuses; it adds no
+# state and renames nothing. Exceptions are grouped apart because they are not
+# a step in the cycle — see docs/linen-lifecycle-investigation.md §3.
+ACTION_CUSTODY: dict = {
+    "collect": "hotel",
+    "linen_out": "hotel",
+    "receive": "laundry",
+    "start_wash": "laundry",
+    "complete_wash": "laundry",
+    "press": "laundry",
+    "ready": "laundry",
+    "deliver": "laundry",
+    "retire": "laundry",
+    "mark_missing": "exception",
+    "mark_damaged": "exception",
+}
+
+
+CUSTODY_GROUPS: list = [
+    {
+        "custody": "hotel",
+        "label": "Hotel Hands",
+        "description": "Linens leaving a hotel for the laundry",
+    },
+    {
+        "custody": "laundry",
+        "label": "Laundry Hands",
+        "description": "Processing at the laundry and return to the hotel",
+    },
+    {
+        "custody": "exception",
+        "label": "Exceptions",
+        "description": "Handover discrepancies, recorded without a cycle step",
+    },
+]
+
+
+# A retired linen has no further lifecycle; a missing/damaged one does.
+TERMINAL_ACTIONS = {"retire"}
+
+
+# Action labels are UI text but belong next to the action they describe.
+ACTION_LABELS: dict = {
+    "collect": "Collect",
+    "linen_out": "Linen Out",
+    "receive": "Receive",
+    "start_wash": "Start Wash",
+    "complete_wash": "Complete Wash",
+    "press": "Press",
+    "ready": "Ready",
+    "deliver": "Deliver",
+    "mark_missing": "Mark Missing",
+    "mark_damaged": "Mark Damaged",
+    "retire": "Retire",
+}
+
+
+def _status_label(status_value: str) -> str:
+    """`AT_LAUNDRY` -> `At Laundry`. Humanising here keeps the vocabulary and
+    its display name in the same place."""
+    return status_value.replace("_", " ").title()
+
+
+def _transition_catalogue() -> list:
+    by_custody: dict = {g["custody"]: [] for g in CUSTODY_GROUPS}
+    for action, to_status in ACTION_STATUS_MAP.items():
+        by_custody[ACTION_CUSTODY[action]].append(
+            LinenTransition(
+                action=action,
+                label=ACTION_LABELS[action],
+                to_status=to_status,
+                to_status_label=_status_label(to_status),
+                custody=ACTION_CUSTODY[action],
+                terminal=action in TERMINAL_ACTIONS,
+            )
+        )
+    return [
+        LinenTransitionGroup(**group, transitions=by_custody[group["custody"]])
+        for group in CUSTODY_GROUPS
+    ]
+
+
+def _transition_catalogue_for(current_user: dict) -> list:
+    """Same vocabulary, filtered to the actions this side may actually submit."""
+
+    allowed = allowed_scan_actions(current_user)
+    groups = []
+    for group in _transition_catalogue():
+        transitions = [t for t in group.transitions if t.action in allowed]
+        if transitions:
+            groups.append(
+                LinenTransitionGroup(
+                    custody=group.custody,
+                    label=group.label,
+                    description=group.description,
+                    transitions=transitions,
+                )
+            )
+    return groups
+
