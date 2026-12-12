@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,7 @@ from ..models import (
     LegacyInvoiceCreate,
 )
 from ..repositories.main_repository import bump_version, enqueue_delete, enqueue_sync
+from ..services import idempotency
 from ..router_utils import log_audit, parse_object_id
 from ..services.hotel_code import format_bill_number, prefix_bill_number
 from ..services.manual_references import (
@@ -658,9 +659,26 @@ async def delete_legacy_invoice(
 async def create_bill(
     payload: ShopBillCreate,
     current_user: dict = Depends(require_capability("bill:write")),
+    request: Request = None,
 ):
     now = datetime.now(timezone.utc)
     laundry_id = resolve_laundry_id(current_user)
+    auth_id = current_user.get("auth_id", "system")
+
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "shop_bill", shop_bills_collection
+    )
+    if replay is not None:
+        return _dec(replay)
+    try:
+        return await _create_bill_body(payload, current_user, now, laundry_id, auth_id, request, owns_key)
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "shop_bill")
+        raise
+
+
+async def _create_bill_body(payload, current_user, now, laundry_id, auth_id, request, owns_key):
     if payload.bill_number:
         bill_number = payload.bill_number.strip()
         # Prefix with hotel code so same number can coexist across hotels.
@@ -727,6 +745,10 @@ async def create_bill(
         "shop_bill",
         doc["id"],
     )
+    if owns_key:
+        await idempotency.record_created(
+            request, auth_id, "shop_bill", doc["id"], laundry_id
+        )
     return _dec(doc)
 
 
@@ -950,8 +972,18 @@ async def record_payment(
     bill_id: str,
     payload: ShopBillPayment,
     current_user: dict = Depends(require_capability("bill:write")),
+    request: Request = None,
 ):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    laundry_id = resolve_laundry_id(current_user)
+    raw = await _find_bill(bill_id, laundry_id)
+    auth_id = current_user.get("auth_id", "system")
+
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "shop_bill_payment", shop_bills_collection
+    )
+    if replay is not None:
+        return _dec(replay)
+
     now = datetime.now(timezone.utc)
     payment_entry = {
         "amount": payload.amount,
@@ -987,7 +1019,17 @@ async def record_payment(
             "updated_at": now,
         }, {"payments": payment_entry}
 
-    await _cas_update_shop_bill(raw, _build)
+    try:
+        await _cas_update_shop_bill(raw, _build)
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "shop_bill_payment")
+        raise
+
+    if owns_key:
+        await idempotency.record_created(
+            request, auth_id, "shop_bill_payment", str(raw["_id"]), laundry_id
+        )
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)

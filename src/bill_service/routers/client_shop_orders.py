@@ -17,12 +17,13 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query, Security
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from pydantic import BaseModel, Field
 
 from ..auth_helper import get_current_client
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import gatepasses_collection, payments_collection, shop_bills_collection
+from ..services import idempotency
 from ..services.gate_pass_records import create_gate_pass_record
 from ..models import GatePassCreate, GatePassItem
 from ..tenancy import scoped_query
@@ -108,11 +109,19 @@ def _order_view(doc: Dict[str, Any]) -> Dict[str, Any]:
 async def create_shop_order(
     payload: ShopOrderCreate,
     session: dict = Depends(resolve_shop_scope),
+    request: Request = None,
 ):
     """Submit laundry to the laundry. Lands as a DRAFT gate pass awaiting the
     laundry's receipt confirmation."""
     scope = session["client_scope"]
     laundry_id = scope["laundry_id"]
+    auth_id = session.get("auth_id") or "shop-client"
+
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "shop_order", gatepasses_collection
+    )
+    if replay is not None:
+        return _order_view(replay)
 
     items = [
         GatePassItem(
@@ -154,7 +163,19 @@ async def create_shop_order(
             laundry_id=laundry_id,
         )
     except ValueError as exc:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "shop_order")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "shop_order")
+        raise
+    if owns_key:
+        created_id = created.get("id") if isinstance(created, dict) else None
+        if created_id:
+            await idempotency.record_created(
+                request, auth_id, "shop_order", str(created_id), laundry_id
+            )
 
     # create_gate_pass_record returns a serialized (already decrypted) view.
     # The row it wrote is encrypted at rest, so re-read it and decrypt through

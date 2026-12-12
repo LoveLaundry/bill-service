@@ -9,7 +9,7 @@ never edited in place.
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..auth_helper import require_capability
 from ..tenancy import assert_same_laundry, laundry_match, owned_filter, resolve_laundry_id, scoped_query
@@ -23,6 +23,7 @@ from ..database.main_db import (
 from ..models import GatePassAdjustmentRequest
 from ..router_utils import parse_object_id, log_audit
 from ..services import balance_engine as be
+from ..services import idempotency
 from ..services.bill_sync import sync_bills_to_gate_pass
 from ..services.transaction_events import (
     build_item_delta,
@@ -130,9 +131,31 @@ async def create_adjustment_request(
 async def create_adjustment_route(
     payload: GatePassAdjustmentRequest,
     current_user: dict = Depends(require_capability("gatepass:write")),
+    request: Request = None,
 ):
     """POST /adjustments — stage an adjustment request (no quantity change)."""
-    return await create_adjustment_request(payload, current_user)
+    laundry_id = resolve_laundry_id(current_user)
+    auth_id = current_user.get("auth_id", "system")
+
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "adjustment", adjustments_collection
+    )
+    if replay is not None:
+        out = dict(replay)
+        out["id"] = str(out.pop("_id"))
+        return out
+
+    try:
+        adj = await create_adjustment_request(payload, current_user)
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "adjustment")
+        raise
+    if owns_key:
+        await idempotency.record_created(
+            request, auth_id, "adjustment", adj["id"], laundry_id
+        )
+    return adj
 
 
 @router.get("")

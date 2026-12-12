@@ -108,3 +108,75 @@ async def test_legacy_key_replay_checks_document_tenant_and_type(mocked_db):
     assert await idem.find_previous(
         request, "user-1", "laundry-b", "bill", docs
     ) is not None
+
+
+# ── claim/begin race safety ───────────────────────────────────────────
+
+async def test_begin_without_header_proceeds_unprotected(mocked_db):
+    owns, replay = await idem.begin(_req(), "u1", "laundry-a", "bill", mocked_db["bills_collection"])
+    assert owns is False and replay is None
+
+
+async def test_begin_claims_key_then_replays_completed_create(mocked_db):
+    request = _req({"X-Idempotency-Key": "dup-1"}, path="/shop-bills")
+    docs = mocked_db["bills_collection"]
+    oid = ObjectId()
+    await docs.insert_one({"_id": oid, "laundry_id": "laundry-a"})
+
+    owns, replay = await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert owns is True and replay is None
+
+    await idem.record_created(request, "u1", "bill", str(oid), "laundry-a")
+
+    owns2, replay2 = await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert owns2 is False
+    assert replay2 is not None and replay2["_id"] == oid
+
+
+async def test_begin_second_claimant_replays_or_waits(mocked_db):
+    """A concurrent request with the same key never creates a second entity."""
+    request = _req({"X-Idempotency-Key": "race-1"}, path="/shop-bills")
+    docs = mocked_db["bills_collection"]
+    oid = ObjectId()
+    await docs.insert_one({"_id": oid, "laundry_id": "laundry-a"})
+
+    owns1, _ = await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert owns1 is True
+
+    # Simulate the owner finishing while the retry is polling.
+    async def finish():
+        import asyncio
+
+        await asyncio.sleep(0.05)
+        await idem.record_created(request, "u1", "bill", str(oid), "laundry-a")
+
+    import asyncio
+
+    owns2, replay2 = await asyncio.gather(
+        finish(), idem.begin(request, "u1", "laundry-a", "bill", docs)
+    )
+    assert replay2[1] is not None and replay2[1]["_id"] == oid
+
+
+async def test_begin_busy_key_raises_409(mocked_db):
+    request = _req({"X-Idempotency-Key": "busy-1"}, path="/shop-bills")
+    docs = mocked_db["bills_collection"]
+
+    owns, _ = await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert owns is True  # claim held, entity_id still None
+
+    with pytest.raises(HTTPException) as exc:
+        await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert exc.value.status_code == 409
+
+
+async def test_clear_releases_key_for_retry(mocked_db):
+    request = _req({"X-Idempotency-Key": "fail-1"}, path="/shop-bills")
+    docs = mocked_db["bills_collection"]
+
+    owns, _ = await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert owns is True
+    await idem.clear(request, "u1", "laundry-a", "bill")
+
+    owns2, replay2 = await idem.begin(request, "u1", "laundry-a", "bill", docs)
+    assert owns2 is True and replay2 is None

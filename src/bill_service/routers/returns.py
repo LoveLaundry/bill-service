@@ -3,9 +3,10 @@ import secrets
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..auth_helper import require_capability
+from ..services import idempotency
 from ..tenancy import LOVE_LAUNDRY_ID, assert_same_laundry, laundry_match, resolve_laundry_id, scoped_query
 from ..database.main_db import returns_collection, gatepasses_collection, deliveries_collection
 from ..models import ReturnCreate, ReturnUpdate, RETURN_STATUSES
@@ -197,12 +198,32 @@ async def _refresh_return_gate_pass_status(gate_pass_id: str) -> None:
 async def create_return(
     payload: ReturnCreate,
     current_user: dict = Depends(require_capability("gatepass:write")),
+    request: Request = None,
 ):
     """Record a garment return from a client."""
     now = datetime.now(timezone.utc)
-    return_id = _generate_return_id()
     laundry_id = resolve_laundry_id(current_user)
+    auth_id = current_user.get("auth_id", "system")
 
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "return", returns_collection
+    )
+    if replay is not None:
+        return _dec(replay)
+
+    return_id = _generate_return_id()
+
+    try:
+        return await _create_return_body(
+            payload, current_user, now, laundry_id, auth_id, request, owns_key, return_id
+        )
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "return")
+        raise
+
+
+async def _create_return_body(payload, current_user, now, laundry_id, auth_id, request, owns_key, return_id):
     items_data = [item.model_dump() for item in payload.items]
     await _validate_return_relationships_and_quantity(
         gate_pass_id=payload.gate_pass_id,
@@ -257,6 +278,10 @@ async def create_return(
     )
 
     await _refresh_return_gate_pass_status(payload.gate_pass_id)
+    if owns_key:
+        await idempotency.record_created(
+            request, auth_id, "return", str(result.inserted_id), laundry_id
+        )
     return _dec(doc)
 
 
