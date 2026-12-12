@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from ..auth_helper import require_capability, require_role
 from ..tenancy import resolve_laundry_id, scoped_query
+from ..money import money
 from ..app_time import day_start, lkt
 from ..crypto_helper import decrypt_dict
 from ..database.connection_manager import get_client
@@ -559,7 +560,7 @@ def _monthly_day_rows(documents: list, start_date: date, end_date: date, price_m
                     })
                     unit_price = 0.0
 
-                line_income = round(quantity * unit_price, 2)
+                line_income = money(quantity * unit_price)
                 total_income += line_income
                 total_quantity += quantity
                 hotel["income"] += line_income
@@ -582,7 +583,7 @@ def _monthly_day_rows(documents: list, start_date: date, end_date: date, price_m
                     "quantity": round(quantity, 2),
                     "unit": "kg" if "curtain" in item_name.casefold() else "pcs",
                     "piece_count": piece_count,
-                    "unit_price": round(unit_price, 2),
+                    "unit_price": money(unit_price),
                     "income": line_income,
                 })
 
@@ -594,13 +595,13 @@ def _monthly_day_rows(documents: list, start_date: date, end_date: date, price_m
             })
 
     for row in hotel_totals.values():
-        row["income"] = round(row["income"], 2)
+        row["income"] = money(row["income"])
         row["quantity"] = round(row["quantity"], 2)
     hotels = sorted(hotel_totals.values(), key=lambda row: row["client_name"].casefold())
     items = [{
         "item_name": row["item_name"],
         "specification": row["specification"],
-        "income": round(row["income"], 2),
+        "income": money(row["income"]),
         "quantity": round(row["quantity"], 2),
         "hotel_count": len(row["hotel_names"]),
     } for row in item_totals.values()]
@@ -610,7 +611,7 @@ def _monthly_day_rows(documents: list, start_date: date, end_date: date, price_m
         "source_of_truth": "monthly_operations_confirmed_receiving",
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
-        "total_income": round(total_income, 2),
+        "total_income": money(total_income),
         "total_quantity": round(total_quantity, 2),
         "unpriced_count": len(unpriced_items),
         "unpriced_items": unpriced_items,
