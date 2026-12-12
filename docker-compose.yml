@@ -1,4 +1,19 @@
+name: bill-service
+
 services:
-  app:
+  bills-backend:
     build: .
+    image: lovelaundry-bills-backend:latest
+    container_name: bills-backend
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:${PORT:-8001}:8000"
     restart: unless-stopped
+    networks:
+      - lovelaundry
+
+networks:
+  lovelaundry:
+    name: lovelaundry
