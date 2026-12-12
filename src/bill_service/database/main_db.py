@@ -22,6 +22,8 @@ dispatch_jobs_collection: AsyncIOMotorCollection = _db.get_collection("dispatch_
 payments_collection: AsyncIOMotorCollection = _db.get_collection("payments")
 loyalty_collection: AsyncIOMotorCollection = _db.get_collection("loyalty_accounts")
 audit_collection: AsyncIOMotorCollection = _db.get_collection("audit_logs")
+# Shared rate-limit/login-throttle counters (infra, not tenant data).
+rate_limit_counters_collection: AsyncIOMotorCollection = _db.get_collection("rate_limit_counters")
 linens_collection: AsyncIOMotorCollection = _db.get_collection("linens")
 linen_events_collection: AsyncIOMotorCollection = _db.get_collection("linen_events")
 live_clocks_collection: AsyncIOMotorCollection = _db.get_collection("live_clocks")
@@ -127,6 +129,8 @@ async def ensure_indexes():
     await audit_collection.create_index("user_id")
     await audit_collection.create_index("entity_id")
     await audit_collection.create_index("laundry_id")
+    # TTL: counter docs carry expire_at; Mongo reaps them automatically.
+    await rate_limit_counters_collection.create_index("expire_at", expireAfterSeconds=0)
 
     # Linens indexes
     await linens_collection.create_index("linen_id", unique=True)

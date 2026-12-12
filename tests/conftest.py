@@ -24,6 +24,7 @@ os.environ.setdefault("MASTER_KEY", "test-only-master-key-love-laundry")
 os.environ.setdefault("SECONDARY_MASTER_KEY", "test-only-secondary-master-key")
 os.environ.setdefault("LOCAL_MASTER_KEY", "test-only-local-master-key")
 os.environ.setdefault("ENCRYPTION_MODE", "single")
+os.environ.setdefault("RATE_LIMIT_STORE", "memory")
 
 import pytest
 from mongomock_motor import AsyncMongoMockClient
@@ -36,6 +37,7 @@ COLLECTION_NAMES = [
     "adjustments_collection",
     "bill_templates_collection",
     "audit_collection",
+    "rate_limit_counters_collection",
     "bills_collection",
     "deliveries_collection",
     "dispatch_jobs_collection",

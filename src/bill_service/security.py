@@ -7,7 +7,6 @@ Secrets are validated at import time in ``auth_helper`` / ``crypto_helper``:
 the service refuses to start when JWT_SECRET or MASTER_KEY is unset, so there
 is no insecure-default state for a health check to report.
 """
-import time
 import re
 import hashlib
 import ipaddress
@@ -17,6 +16,7 @@ from typing import Optional
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from .rate_limit_store import RateLimitStore
 
 # A client-supplied correlation id is echoed back in `X-Request-Id`. It is
 # attacker-controlled, so it is only trusted when it matches this shape —
@@ -70,36 +70,21 @@ def _resolve_request_id(request: Request) -> str:
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, requests_per_minute: int = 300):
+    def __init__(self, app, requests_per_minute: int = 300, store=None):
         super().__init__(app)
         self.limit = requests_per_minute
-        self._buckets: dict[str, list[float]] = {}
-        self._last_prune = time.time()
+        self._store = store or RateLimitStore()
 
     async def dispatch(self, request: Request, call_next):
-        key = _client_key(request)
-        now = time.time()
-        window_start = now - 60.0
-        # Drop idle keys periodically; otherwise the dict keeps one entry per
-        # distinct client IP for the process lifetime (unbounded memory growth).
-        if now - self._last_prune >= 60.0:
-            pruned = {}
-            for bucket_key, stamps in self._buckets.items():
-                live = [t for t in stamps if t >= window_start]
-                if live:
-                    pruned[bucket_key] = live
-            self._buckets = pruned
-            self._last_prune = now
-        hits = [t for t in self._buckets.get(key, []) if t >= window_start]
-        self._buckets[key] = hits
-        if len(hits) >= self.limit:
-            retry_after = max(1, int(60.0 - (now - min(hits))))
+        allowed, retry_after = await self._store.hit(
+            f"ip:{_client_key(request)}", self.limit, 60
+        )
+        if not allowed:
             return JSONResponse(
                 status_code=429,
                 content={"detail": "Rate limit exceeded — try again shortly."},
-                headers={"Retry-After": str(retry_after)},
+                headers={"Retry-After": str(max(1, int(retry_after)))},
             )
-        self._buckets[key] = [*hits, now]
         return await call_next(request)
 
 
