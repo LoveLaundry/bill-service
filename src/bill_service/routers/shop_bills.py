@@ -231,6 +231,83 @@ def _clamp_paid(requested, grand_total: float) -> float:
     return round(min(max(amount, 0.0), max(grand_total, 0.0)), 2)
 
 
+# Fields whose concurrent change must invalidate an in-flight read-modify-
+# write: the money aggregates, the item list, the embedded payment log and
+# the lock flag. Field-level encryption wraps ONE DEK per document (see
+# encryption_metadata), so a $set touching any sensitive field must re-encrypt
+# ALL of them together — _enc_for_set() does that from the freshly-read
+# document on every CAS attempt.
+_SHOP_BILL_CAS_FIELDS = (
+    "paid_amount", "outstanding_amount", "payment_status", "grand_total",
+    "total_amount", "total_quantity", "items", "payments", "locked",
+)
+
+
+def _shop_bill_cas_filter(raw: dict) -> dict:
+    """CAS filter: the write only lands while these fields are unchanged."""
+    query = {"_id": raw["_id"]}
+    for field in _SHOP_BILL_CAS_FIELDS:
+        if field in raw:
+            query[field] = raw[field]
+        else:
+            query[field] = {"$exists": False}
+    return query
+
+
+def _enc_for_set(current_dec: dict, set_fields: dict) -> dict:
+    """Build the $set fragment for a shop-bill write.
+
+    Writes that touch no sensitive field emit plain values and no encryption
+    metadata, leaving the stored DEK untouched. Writes that touch a sensitive
+    field re-encrypt EVERY sensitive field from the current document under a
+    fresh DEK — a partial re-encrypt would orphan the untouched fields.
+    """
+    plain = {k: v for k, v in set_fields.items() if k not in SENSITIVE_FIELDS}
+    if not any(k in SENSITIVE_FIELDS for k in set_fields):
+        return plain
+    sensitive: dict = {}
+    for key in SENSITIVE_FIELDS:
+        if key in set_fields:
+            sensitive[key] = set_fields[key]
+        elif key in current_dec:
+            sensitive[key] = current_dec[key]
+    plain.update(_enc(sensitive))
+    return plain
+
+
+async def _cas_update_shop_bill(raw: dict, build) -> tuple[dict, bool]:
+    """CAS-guarded read-modify-write for shop bills.
+
+    ``build(decrypted_doc)`` returns ``(set_fields, push_fields)`` derived
+    from the freshest document, or ``None`` to skip the write. The update
+    commits only while the CAS fields it was computed from are unchanged, so
+    a concurrent payment, item edit or lock can no longer be silently
+    overwritten by a stale whole-document rewrite. Returns ``(fresh_raw,
+    committed)``; retries up to 20 times, then raises 409.
+    """
+    oid = raw["_id"]
+    for _ in range(20):
+        current = await shop_bills_collection.find_one({"_id": oid})
+        if not current:
+            raise HTTPException(status_code=404, detail="Shop bill not found")
+        dec = _dec(current)
+        dec.pop("id", None)
+        ops = build(dec)
+        if ops is None:
+            return current, False
+        set_fields, push_fields = ops
+        update: dict = {"$set": _enc_for_set(dec, set_fields)}
+        if push_fields:
+            update["$push"] = push_fields
+        result = await shop_bills_collection.update_one(_shop_bill_cas_filter(current), update)
+        if result.matched_count == 1:
+            return await shop_bills_collection.find_one({"_id": oid}), True
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Bill was updated concurrently. Please retry.",
+    )
+
+
 def _build_bill_doc(body: dict, bill_number: str, now: datetime) -> dict:
     """Build a full shop bill document from a request body dict."""
     items = body.get("items", []) or []
@@ -706,36 +783,45 @@ async def update_bill(
         raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
 
     now = datetime.now(timezone.utc)
-    update_fields: dict = {}
 
-    for field in ("status", "payment_status", "notes", "delivery_date", "discounts", "transport_fee", "taxes", "tags", "locked"):
-        val = getattr(payload, field)
-        if val is not None:
-            update_fields[field] = val
+    def _build(dec: dict):
+        if dec.get("locked"):
+            raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        update_fields: dict = {}
+        for field in ("status", "payment_status", "notes", "delivery_date", "discounts", "transport_fee", "taxes", "tags", "locked"):
+            val = getattr(payload, field)
+            if val is not None:
+                update_fields[field] = val
 
-    if payload.items is not None:
-        items = [i.model_dump() for i in payload.items]
-        _prepare_items(items)
-        update_fields["items"] = items
+        if payload.items is not None:
+            items = [i.model_dump() for i in payload.items]
+            _prepare_items(items)
+            update_fields["items"] = items
 
-    existing_items = update_fields.get("items", doc.get("items", []))
-    discounts = update_fields.get("discounts", doc.get("discounts", 0)) or 0
-    transport_fee = update_fields.get("transport_fee", doc.get("transport_fee", 0)) or 0
-    taxes = update_fields.get("taxes", doc.get("taxes", 0)) or 0
-    totals = _calc_totals(existing_items, discounts, transport_fee, taxes)
+        existing_items = update_fields.get("items", dec.get("items", []))
+        discounts = update_fields.get("discounts", dec.get("discounts", 0)) or 0
+        transport_fee = update_fields.get("transport_fee", dec.get("transport_fee", 0)) or 0
+        taxes = update_fields.get("taxes", dec.get("taxes", 0)) or 0
+        totals = _calc_totals(existing_items, discounts, transport_fee, taxes)
 
-    update_fields["total_quantity"] = totals["total_quantity"]
-    update_fields["total_amount"] = totals["total_amount"]
-    update_fields["grand_total"] = totals["grand_total"]
-    update_fields["outstanding_amount"] = round(
-        totals["grand_total"] - doc.get("paid_amount", 0), 2
-    )
-    update_fields["updated_at"] = now
+        update_fields["total_quantity"] = totals["total_quantity"]
+        update_fields["total_amount"] = totals["total_amount"]
+        update_fields["grand_total"] = totals["grand_total"]
+        update_fields["outstanding_amount"] = round(
+            totals["grand_total"] - dec.get("paid_amount", 0), 2
+        )
+        update_fields["updated_at"] = now
+        return update_fields, None
 
-    if not update_fields:
+    if not any(
+        getattr(payload, f) is not None
+        for f in ("status", "payment_status", "notes", "delivery_date", "discounts", "transport_fee", "taxes", "tags", "locked", "items")
+    ):
         raise HTTPException(status_code=400, detail="No fields to update")
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(update_fields)})
+    _, committed = await _cas_update_shop_bill(raw, _build)
+    if not committed:
+        raise HTTPException(status_code=400, detail="No fields to update")
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -745,7 +831,7 @@ async def update_bill(
         "BILL_UPDATE",
         "shop_bill",
         str(raw["_id"]),
-        details={"edited_fields": list(update_fields.keys())},
+        details={"edited_fields": [f for f in ("status", "payment_status", "notes", "delivery_date", "discounts", "transport_fee", "taxes", "tags", "locked", "items") if getattr(payload, f) is not None]},
     )
 
     updated = await shop_bills_collection.find_one({"_id": raw["_id"]})
@@ -765,7 +851,7 @@ async def delete_bill(
 
     # Bump before deleting: bump_version needs the document to still exist.
     new_version = await bump_version("shop_bill", raw["_id"])
-    await shop_bills_collection.delete_one({"_id": raw["_id"]})
+    await shop_bills_collection.delete_one(owned_filter(raw["_id"], resolve_laundry_id(current_user)))
     await enqueue_delete("shop_bill", raw["_id"], new_version)
 
     await log_audit(
@@ -791,11 +877,10 @@ async def change_status(
     doc = _dec(raw)
     now = datetime.now(timezone.utc)
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["status"] = new_status
-    merged["updated_at"] = now
+    def _build(dec: dict):
+        return {"status": new_status, "updated_at": now}, None
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -867,44 +952,42 @@ async def record_payment(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
-
-    if doc.get("payment_status") in ("PAID", "CANCELLED", "REFUNDED"):
-        raise HTTPException(status_code=400, detail="Cannot record payment on this bill")
-
-    outstanding = doc.get("outstanding_amount", 0) or 0
-    if payload.amount > outstanding + 0.01:
-        raise HTTPException(status_code=400, detail=f"Payment amount {payload.amount} exceeds outstanding {outstanding}")
-
-    new_paid = round(doc.get("paid_amount", 0) + payload.amount, 2)
-    new_outstanding = round(doc.get("grand_total", 0) - new_paid, 2)
-    if new_outstanding < 0.01:
-        new_outstanding = 0.0
-        new_payment_status = "PAID"
-    elif new_paid > 0:
-        new_payment_status = "PARTIALLY_PAID"
-    else:
-        new_payment_status = doc.get("payment_status", "PENDING")
-
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["paid_amount"] = new_paid
-    merged["outstanding_amount"] = new_outstanding
-    merged["payment_status"] = new_payment_status
-    merged["updated_at"] = now
-
-    if not doc.get("payments"):
-        merged["payments"] = []
-    merged.setdefault("payments", []).append({
+    payment_entry = {
         "amount": payload.amount,
         "payment_method": payload.payment_method,
         "payment_date": payload.payment_date.isoformat() if isinstance(payload.payment_date, datetime) else str(payload.payment_date),
         "reference": payload.reference,
         "notes": payload.notes,
         "recorded_at": now.isoformat(),
-    })
+    }
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    def _build(dec: dict):
+        if dec.get("payment_status") in ("PAID", "CANCELLED", "REFUNDED"):
+            raise HTTPException(status_code=400, detail="Cannot record payment on this bill")
+
+        outstanding = dec.get("outstanding_amount", 0) or 0
+        if payload.amount > outstanding + 0.01:
+            raise HTTPException(status_code=400, detail=f"Payment amount {payload.amount} exceeds outstanding {outstanding}")
+
+        new_paid = round(dec.get("paid_amount", 0) + payload.amount, 2)
+        new_outstanding = round(dec.get("grand_total", 0) - new_paid, 2)
+        if new_outstanding < 0.01:
+            new_outstanding = 0.0
+            new_payment_status = "PAID"
+        elif new_paid > 0:
+            new_payment_status = "PARTIALLY_PAID"
+        else:
+            new_payment_status = dec.get("payment_status", "PENDING")
+
+        return {
+            "paid_amount": new_paid,
+            "outstanding_amount": new_outstanding,
+            "payment_status": new_payment_status,
+            "updated_at": now,
+        }, {"payments": payment_entry}
+
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -931,27 +1014,35 @@ async def split_bill(
     if doc.get("locked"):
         raise HTTPException(status_code=400, detail="Cannot split a locked bill")
 
-    items = doc.get("items", [])
     indices = sorted(payload.item_indices, reverse=True)
-
-    if any(i < 0 or i >= len(items) for i in indices):
+    items_check = doc.get("items", [])
+    if any(i < 0 or i >= len(items_check) for i in indices):
         raise HTTPException(status_code=400, detail="Invalid item index")
 
-    moved_items = []
-    for idx in indices:
-        moved_items.append(items.pop(idx))
-
     now = datetime.now(timezone.utc)
+    moved_items: list = []
 
-    remaining_totals = _calc_totals(items, doc.get("discounts", 0), doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["items"] = items
-    merged["total_quantity"] = remaining_totals["total_quantity"]
-    merged["total_amount"] = remaining_totals["total_amount"]
-    merged["grand_total"] = remaining_totals["grand_total"]
-    merged["outstanding_amount"] = round(remaining_totals["grand_total"] - doc.get("paid_amount", 0), 2)
-    merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    def _build(dec: dict):
+        if dec.get("locked"):
+            raise HTTPException(status_code=400, detail="Cannot split a locked bill")
+        items = list(dec.get("items", []))
+        moved = []
+        for idx in indices:
+            moved.append(items.pop(idx))
+        remaining_totals = _calc_totals(items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        set_fields = {
+            "items": items,
+            "total_quantity": remaining_totals["total_quantity"],
+            "total_amount": remaining_totals["total_amount"],
+            "grand_total": remaining_totals["grand_total"],
+            "outstanding_amount": round(remaining_totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "updated_at": now,
+        }
+        moved_items.clear()
+        moved_items.extend(moved)
+        return set_fields, None
+
+    await _cas_update_shop_bill(raw, _build)
 
     moved_totals_data = _calc_totals(moved_items)
     moved_grand = moved_totals_data["grand_total"]
@@ -1016,7 +1107,7 @@ async def merge_bills(
         raise HTTPException(status_code=400, detail="Cannot merge into a locked bill")
 
     now = datetime.now(timezone.utc)
-    all_items = list(base.get("items", []))
+    other_items: list = []
     merged_ids = [bill_id]
 
     for other_id in payload.bill_ids:
@@ -1028,21 +1119,25 @@ async def merge_bills(
         if other_doc.get("locked"):
             raise HTTPException(status_code=400, detail=f"Bill {other_id} is locked")
 
-        all_items.extend(other_doc.get("items", []))
+        other_items.extend(other_doc.get("items", []))
         merged_ids.append(other_id)
 
-    _prepare_items(all_items)
-    totals = _calc_totals(all_items, base.get("discounts", 0), base.get("transport_fee", 0), base.get("taxes", 0))
+    def _build(dec: dict):
+        if dec.get("locked"):
+            raise HTTPException(status_code=400, detail="Cannot merge into a locked bill")
+        all_items = list(dec.get("items", [])) + [dict(i) for i in other_items]
+        _prepare_items(all_items)
+        totals = _calc_totals(all_items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {
+            "items": all_items,
+            "total_quantity": totals["total_quantity"],
+            "total_amount": totals["total_amount"],
+            "grand_total": totals["grand_total"],
+            "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "updated_at": now,
+        }, None
 
-    update = {k: v for k, v in base.items() if k not in ("id", "_id")}
-    update["items"] = all_items
-    update["total_quantity"] = totals["total_quantity"]
-    update["total_amount"] = totals["total_amount"]
-    update["grand_total"] = totals["grand_total"]
-    update["outstanding_amount"] = round(totals["grand_total"] - base.get("paid_amount", 0), 2)
-    update["updated_at"] = now
-
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(update)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1127,16 +1222,17 @@ async def make_recurring(
         raise HTTPException(status_code=400, detail=f"Invalid interval. Must be one of {RECURRING_INTERVALS}")
 
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["is_recurring"] = True
-    merged["recurring_interval"] = interval
-    merged["recurring_end_date"] = body.get("recurring_end_date")
-    merged["updated_at"] = now
+    def _build(dec: dict):
+        return {
+            "is_recurring": True,
+            "recurring_interval": interval,
+            "recurring_end_date": body.get("recurring_end_date"),
+            "updated_at": now,
+        }, None
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1157,16 +1253,17 @@ async def cancel_recurring(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["is_recurring"] = False
-    merged["recurring_interval"] = None
-    merged["recurring_end_date"] = None
-    merged["updated_at"] = now
+    def _build(dec: dict):
+        return {
+            "is_recurring": False,
+            "recurring_interval": None,
+            "recurring_end_date": None,
+            "updated_at": now,
+        }, None
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1328,25 +1425,21 @@ async def update_notes(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
     new_notes = body.get("notes", "")
 
-    history = doc.get("notes_history", [])
-    history.append({
-        "old_notes": doc.get("notes", ""),
-        "new_notes": new_notes,
-        "category": body.get("category", "general"),
-        "changed_by": current_user.get("auth_id", "system"),
-        "changed_at": now.isoformat(),
-    })
+    def _build(dec: dict):
+        history = list(dec.get("notes_history", []))
+        history.append({
+            "old_notes": dec.get("notes", ""),
+            "new_notes": new_notes,
+            "category": body.get("category", "general"),
+            "changed_by": current_user.get("auth_id", "system"),
+            "changed_at": now.isoformat(),
+        })
+        return {"notes": new_notes, "notes_history": history, "updated_at": now}, None
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["notes"] = new_notes
-    merged["notes_history"] = history
-    merged["updated_at"] = now
-
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1377,22 +1470,19 @@ async def add_tag(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
     tag = body.get("tag", "").strip()
 
     if not tag:
         raise HTTPException(status_code=400, detail="Tag cannot be empty")
 
-    tags = doc.get("tags", [])
-    if tag not in tags:
-        tags.append(tag)
+    def _build(dec: dict):
+        tags = list(dec.get("tags", []))
+        if tag not in tags:
+            tags.append(tag)
+        return {"tags": tags, "updated_at": now}, None
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["tags"] = tags
-    merged["updated_at"] = now
-
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1409,18 +1499,13 @@ async def remove_tag(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
 
-    tags = doc.get("tags", [])
-    if tag in tags:
-        tags.remove(tag)
+    def _build(dec: dict):
+        tags = [t for t in dec.get("tags", []) if t != tag]
+        return {"tags": tags, "updated_at": now}, None
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["tags"] = tags
-    merged["updated_at"] = now
-
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1442,7 +1527,6 @@ async def add_item(
         raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
 
     now = datetime.now(timezone.utc)
-    items = doc.get("items", [])
     new_item = {
         "item_name": body.get("item_name", ""),
         "specification": body.get("specification"),
@@ -1453,17 +1537,23 @@ async def add_item(
         "discount_type": body.get("discount_type", "FIXED"),
     }
     new_item["line_total"] = _calc_item_line_total(new_item)
-    items.append(new_item)
-    _prepare_items(items)
 
-    totals = _calc_totals(items, doc.get("discounts", 0), doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["items"] = items
-    merged.update(totals)
-    merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2)
-    merged["updated_at"] = now
+    def _build(dec: dict):
+        if dec.get("locked"):
+            raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        items = list(dec.get("items", [])) + [dict(new_item)]
+        _prepare_items(items)
+        totals = _calc_totals(items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {
+            "items": items,
+            "total_quantity": totals["total_quantity"],
+            "total_amount": totals["total_amount"],
+            "grand_total": totals["grand_total"],
+            "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "updated_at": now,
+        }, None
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1489,17 +1579,26 @@ async def remove_item(
         raise HTTPException(status_code=400, detail="Invalid item index")
 
     now = datetime.now(timezone.utc)
-    items.pop(item_index)
-    _prepare_items(items)
 
-    totals = _calc_totals(items, doc.get("discounts", 0), doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["items"] = items
-    merged.update(totals)
-    merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2)
-    merged["updated_at"] = now
+    def _build(dec: dict):
+        if dec.get("locked"):
+            raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        current = list(dec.get("items", []))
+        if item_index < 0 or item_index >= len(current):
+            raise HTTPException(status_code=400, detail="Invalid item index")
+        current.pop(item_index)
+        _prepare_items(current)
+        totals = _calc_totals(current, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {
+            "items": current,
+            "total_quantity": totals["total_quantity"],
+            "total_amount": totals["total_amount"],
+            "grand_total": totals["grand_total"],
+            "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "updated_at": now,
+        }, None
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -1727,15 +1826,18 @@ async def bulk_status(
             assert_same_laundry(raw, laundry_id, "Shop bill")
         except HTTPException:
             continue
-        doc = _dec(raw)
-        if doc.get("locked"):
+        try:
+            def _build(dec: dict):
+                if dec.get("locked"):
+                    return None
+                return {"status": payload.status, "updated_at": now}, None
+
+            if not (await _cas_update_shop_bill(raw, _build))[1]:
+                continue
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_409_CONFLICT:
+                raise
             continue
-
-        merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-        merged["status"] = payload.status
-        merged["updated_at"] = now
-
-        await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
         vi = await bump_version("shop_bill", raw["_id"])
         await enqueue_sync("shop_bill", raw["_id"], vi)
         updated += 1
@@ -1793,14 +1895,12 @@ async def mark_delivered(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
 
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["status"] = "DELIVERED"
-    merged["updated_at"] = now
+    def _build(dec: dict):
+        return {"status": "DELIVERED", "updated_at": now}, None
 
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    await _cas_update_shop_bill(raw, _build)
 
     new_version = await bump_version("shop_bill", raw["_id"])
     await enqueue_sync("shop_bill", raw["_id"], new_version)
@@ -2017,80 +2117,85 @@ async def dashboard_summary(
 
 @router.patch("/{bill_id}/transport-fee")
 async def update_transport_fee(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw)
-    if doc.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
     now = datetime.now(timezone.utc); new_fee = body.get("transport_fee", 0)
-    totals = _calc_totals(doc.get("items", []), doc.get("discounts", 0), new_fee, doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["transport_fee"] = new_fee; merged.update(totals); merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    def _build(dec: dict):
+        if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        totals = _calc_totals(dec.get("items", []), dec.get("discounts", 0), new_fee, dec.get("taxes", 0))
+        return {"transport_fee": new_fee, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_TRANSPORT_FEE", "shop_bill", bill_id, {"transport_fee": new_fee})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
 
 @router.patch("/{bill_id}/taxes")
 async def update_taxes(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw)
-    if doc.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
     now = datetime.now(timezone.utc); new_taxes = body.get("taxes", 0)
-    totals = _calc_totals(doc.get("items", []), doc.get("discounts", 0), doc.get("transport_fee", 0), new_taxes)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["taxes"] = new_taxes; merged.update(totals); merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    def _build(dec: dict):
+        if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        totals = _calc_totals(dec.get("items", []), dec.get("discounts", 0), dec.get("transport_fee", 0), new_taxes)
+        return {"taxes": new_taxes, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_TAXES", "shop_bill", bill_id, {"taxes": new_taxes})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
 
 @router.patch("/{bill_id}/items/{item_index}")
 async def update_item(bill_id: str, item_index: int, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw)
-    if doc.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
-    items = doc.get("items", [])
-    if item_index < 0 or item_index >= len(items): raise HTTPException(status_code=400, detail="Invalid item index")
-    now = datetime.now(timezone.utc); item = items[item_index]
-    for f in ("item_name", "specification", "category", "unit_price", "quantity", "discount", "discount_type"):
-        if f in body: item[f] = body[f]
-    item["line_total"] = _calc_item_line_total(item); _prepare_items(items)
-    totals = _calc_totals(items, doc.get("discounts", 0), doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["items"] = items; merged.update(totals); merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        items = [dict(i) for i in dec.get("items", [])]
+        if item_index < 0 or item_index >= len(items): raise HTTPException(status_code=400, detail="Invalid item index")
+        item = items[item_index]
+        for f in ("item_name", "specification", "category", "unit_price", "quantity", "discount", "discount_type"):
+            if f in body: item[f] = body[f]
+        item["line_total"] = _calc_item_line_total(item); _prepare_items(items)
+        totals = _calc_totals(items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {"items": items, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ITEM_UPDATE", "shop_bill", bill_id, {"item_index": item_index})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
 
 @router.patch("/{bill_id}/items/reorder")
 async def reorder_items(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw)
-    if doc.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
-    items = doc.get("items", []); order = body.get("order", [])
-    if len(order) != len(items): raise HTTPException(status_code=400, detail="Order must match items")
-    reordered = [items[i] for i in order if 0 <= i < len(items)]
-    now = datetime.now(timezone.utc); _prepare_items(reordered)
-    totals = _calc_totals(reordered, doc.get("discounts", 0), doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["items"] = reordered; merged.update(totals); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    order = body.get("order", [])
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        items = dec.get("items", [])
+        if len(order) != len(items): raise HTTPException(status_code=400, detail="Order must match items")
+        reordered = [dict(items[i]) for i in order if 0 <= i < len(items)]
+        _prepare_items(reordered)
+        totals = _calc_totals(reordered, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {"items": reordered, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ITEMS_REORDER", "shop_bill", bill_id, {"order": order})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
 
 @router.patch("/{bill_id}/link-quotation")
 async def link_quotation(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["quotation_id"] = body.get("quotation_id"); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc); qid = body.get("quotation_id")
+    def _build(dec: dict):
+        return {"quotation_id": qid, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_LINK_QUOTATION", "shop_bill", bill_id, {"quotation_id": body.get("quotation_id")})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
 
 @router.delete("/{bill_id}/link-quotation")
 async def unlink_quotation(bill_id: str, current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["quotation_id"] = None; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        return {"quotation_id": None, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_UNLINK_QUOTATION", "shop_bill", bill_id)
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2105,13 +2210,17 @@ async def bulk_status_notes(body: dict = Body(...), current_user: dict = Depends
     for bid in bill_ids:
         raw = await shop_bills_collection.find_one({"_id": parse_object_id(bid, "Bill ID")})
         if not raw: continue
-        doc = _dec(raw)
-        if doc.get("locked"): continue
-        merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-        merged["status"] = status_val
-        if notes: merged["notes"] = (merged.get("notes") or "") + f"\n[STATUS] {notes}"
-        merged["updated_at"] = now
-        await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+        try:
+            assert_same_laundry(raw, _bulk_laundry, "Shop bill")
+            def _build(dec: dict):
+                if dec.get("locked"): return None
+                set_fields = {"status": status_val, "updated_at": now}
+                if notes: set_fields["notes"] = (dec.get("notes") or "") + f"\n[STATUS] {notes}"
+                return set_fields, None
+            if not (await _cas_update_shop_bill(raw, _build))[1]: continue
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_409_CONFLICT: raise
+            continue
         vi = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], vi); updated += 1
     await log_audit(current_user.get("auth_id", "system"), "bulk_status_notes", "shop_bill", "multiple", details={"count": updated, "status": status_val})
     return {"updated": updated}
@@ -2154,12 +2263,13 @@ async def by_tag(tag: str, skip: int = Query(0, ge=0), limit: int = Query(50, ge
 
 @router.post("/{bill_id}/notes-category")
 async def note_cat(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    history = doc.get("notes_history", [])
-    history.append({"old_notes": doc.get("notes", ""), "new_notes": body.get("note", ""), "category": body.get("category", "general"), "changed_by": current_user.get("auth_id", "system"), "changed_at": now.isoformat()})
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["notes"] = body.get("note", ""); merged["notes_history"] = history; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc); new_note = body.get("note", "")
+    def _build(dec: dict):
+        history = list(dec.get("notes_history", []))
+        history.append({"old_notes": dec.get("notes", ""), "new_notes": new_note, "category": body.get("category", "general"), "changed_by": current_user.get("auth_id", "system"), "changed_at": now.isoformat()})
+        return {"notes": new_note, "notes_history": history, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_NOTES_UPDATE", "shop_bill", bill_id, {"category": body.get("category", "general")})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2274,10 +2384,13 @@ async def update_tpl(template_id: str, body: dict = Body(...), current_user: dic
 
 @router.post("/{bill_id}/attachments")
 async def add_att(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    atts = doc.get("attachments", []); atts.append({"name": body.get("name", ""), "url": body.get("url", ""), "added_at": now.isoformat()})
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}; merged["attachments"] = atts; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        atts = list(dec.get("attachments", []))
+        atts.append({"name": body.get("name", ""), "url": body.get("url", ""), "added_at": now.isoformat()})
+        return {"attachments": atts, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ATTACHMENT_ADD", "shop_bill", bill_id, {"name": body.get("name", "")})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2288,11 +2401,14 @@ async def get_att(bill_id: str, current_user: dict = Depends(require_capability(
 
 @router.delete("/{bill_id}/attachments/{index}")
 async def del_att(bill_id: str, index: int, current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); atts = doc.get("attachments", [])
-    if index < 0 or index >= len(atts): raise HTTPException(status_code=400, detail="Invalid index")
-    now = datetime.now(timezone.utc); atts.pop(index)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}; merged["attachments"] = atts; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        atts = list(dec.get("attachments", []))
+        if index < 0 or index >= len(atts): raise HTTPException(status_code=400, detail="Invalid index")
+        atts.pop(index)
+        return {"attachments": atts, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ATTACHMENT_REMOVE", "shop_bill", bill_id, {"index": index})
     return {"message": "Attachment deleted"}
@@ -2484,13 +2600,19 @@ async def projection(days: int = Query(30, ge=1, le=90), current_user: dict = De
 
 @router.post("/{bill_id}/refund")
 async def refund(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("payment:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc); amt = body.get("amount", 0)
-    new_paid = max(0, doc.get("paid_amount", 0) - amt)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["paid_amount"] = round(new_paid, 2); merged["outstanding_amount"] = round(doc.get("grand_total", 0) - new_paid, 2)
-    merged["payment_status"] = "PAID" if merged["outstanding_amount"] <= 0.01 else "PARTIALLY_PAID" if new_paid > 0 else "PENDING"
-    merged["notes"] = (merged.get("notes") or "") + f"\n[REFUND] Rs. {amt:,.2f}"; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc); amt = body.get("amount", 0)
+    def _build(dec: dict):
+        new_paid = max(0, dec.get("paid_amount", 0) - amt)
+        outstanding = round(dec.get("grand_total", 0) - new_paid, 2)
+        return {
+            "paid_amount": round(new_paid, 2),
+            "outstanding_amount": outstanding,
+            "payment_status": "PAID" if outstanding <= 0.01 else "PARTIALLY_PAID" if new_paid > 0 else "PENDING",
+            "notes": (dec.get("notes") or "") + f"\n[REFUND] Rs. {amt:,.2f}",
+            "updated_at": now,
+        }, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_REFUND", "shop_bill", bill_id, {"amount": amt})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2506,19 +2628,20 @@ async def credit_note(bill_id: str, body: dict = Body(...), current_user: dict =
 
 @router.patch("/{bill_id}/items/bulk-update")
 async def bulk_items(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw)
-    if doc.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
-    items = doc.get("items", []); now = datetime.now(timezone.utc)
-    for u in body.get("items", []):
-        idx = u.get("index")
-        if idx is not None and 0 <= idx < len(items):
-            for f in ("unit_price", "quantity", "discount", "discount_type"):
-                if f in u: items[idx][f] = u[f]
-            items[idx]["line_total"] = _calc_item_line_total(items[idx])
-    _prepare_items(items); totals = _calc_totals(items, doc.get("discounts", 0), doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["items"] = items; merged.update(totals); merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        items = [dict(i) for i in dec.get("items", [])]
+        for u in body.get("items", []):
+            idx = u.get("index")
+            if idx is not None and 0 <= idx < len(items):
+                for f in ("unit_price", "quantity", "discount", "discount_type"):
+                    if f in u: items[idx][f] = u[f]
+                items[idx]["line_total"] = _calc_item_line_total(items[idx])
+        _prepare_items(items); totals = _calc_totals(items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {"items": items, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ITEMS_BULK_UPDATE", "shop_bill", bill_id, {"count": len(body.get("items", []))})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2681,10 +2804,11 @@ async def attention_needed(
 
 @router.post("/{bill_id}/archive")
 async def archive_bill(bill_id: str, current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["archived"] = True; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        return {"archived": True, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ARCHIVE", "shop_bill", bill_id)
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2692,10 +2816,11 @@ async def archive_bill(bill_id: str, current_user: dict = Depends(require_capabi
 
 @router.post("/{bill_id}/restore")
 async def restore_bill(bill_id: str, current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["archived"] = False; merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
+    def _build(dec: dict):
+        return {"archived": False, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_RESTORE", "shop_bill", bill_id)
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2725,17 +2850,21 @@ async def bulk_mark_paid(body: dict = Body(...), current_user: dict = Depends(re
             continue
         try:
             assert_same_laundry(raw, laundry_id, "Shop bill")
-        except HTTPException:
+            def _build(dec: dict):
+                if dec.get("locked"):
+                    return None
+                return {
+                    "paid_amount": dec.get("grand_total", 0),
+                    "outstanding_amount": 0.0,
+                    "payment_status": "PAID",
+                    "updated_at": now,
+                }, None
+            if not (await _cas_update_shop_bill(raw, _build))[1]:
+                continue
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_409_CONFLICT:
+                raise
             continue
-        doc = _dec(raw)
-        if doc.get("locked"):
-            continue
-        merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-        merged["paid_amount"] = doc.get("grand_total", 0)
-        merged["outstanding_amount"] = 0.0
-        merged["payment_status"] = "PAID"
-        merged["updated_at"] = now
-        await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
         v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
         updated += 1
     await log_audit(current_user.get("auth_id", "system"), "BILL_BULK_MARK_PAID", "shop_bill", "multiple", details={"count": updated})
@@ -2903,15 +3032,14 @@ async def payment_history(bill_id: str, current_user: dict = Depends(require_cap
 
 @router.patch("/{bill_id}/discount")
 async def update_discount(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw)
-    if doc.get("locked"):
-        raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
     now = datetime.now(timezone.utc); new_discount = body.get("discount", 0)
-    totals = _calc_totals(doc.get("items", []), new_discount, doc.get("transport_fee", 0), doc.get("taxes", 0))
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["discounts"] = new_discount; merged.update(totals)
-    merged["outstanding_amount"] = round(totals["grand_total"] - doc.get("paid_amount", 0), 2); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    def _build(dec: dict):
+        if dec.get("locked"):
+            raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
+        totals = _calc_totals(dec.get("items", []), new_discount, dec.get("transport_fee", 0), dec.get("taxes", 0))
+        return {"discounts": new_discount, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_DISCOUNT", "shop_bill", bill_id, {"discount": new_discount})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2919,10 +3047,11 @@ async def update_discount(bill_id: str, body: dict = Body(...), current_user: di
 
 @router.patch("/{bill_id}/delivery-date")
 async def change_delivery_date(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["delivery_date"] = body.get("delivery_date"); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc); dd = body.get("delivery_date")
+    def _build(dec: dict):
+        return {"delivery_date": dd, "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_DELIVERY_DATE", "shop_bill", bill_id, {"delivery_date": body.get("delivery_date")})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2930,13 +3059,14 @@ async def change_delivery_date(bill_id: str, body: dict = Body(...), current_use
 
 @router.post("/{bill_id}/transfer-client")
 async def transfer_client(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc)
     new_name = (body.get("client_name") or "").strip()
     if not new_name:
         raise HTTPException(status_code=400, detail="client_name is required")
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["client_name"] = new_name; merged["client_name_search"] = _get_search_token(new_name); merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    def _build(dec: dict):
+        return {"client_name": new_name, "client_name_search": _get_search_token(new_name), "updated_at": now}, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_TRANSFER_CLIENT", "shop_bill", bill_id, {"new_client_name": new_name})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2944,14 +3074,14 @@ async def transfer_client(bill_id: str, body: dict = Body(...), current_user: di
 
 @router.post("/{bill_id}/void")
 async def void_bill(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
-    raw = await _find_bill(bill_id, resolve_laundry_id(current_user)); doc = _dec(raw); now = datetime.now(timezone.utc)
-    merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-    merged["status"] = "CANCELLED"; merged["payment_status"] = "CANCELLED"; merged["locked"] = True
-    reason = body.get("reason", "")
-    if reason:
-        merged["notes"] = (merged.get("notes") or "") + f"\n[VOID] {reason}"
-    merged["updated_at"] = now
-    await shop_bills_collection.update_one({"_id": raw["_id"]}, {"$set": _enc(merged)})
+    raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
+    now = datetime.now(timezone.utc); reason = body.get("reason", "")
+    def _build(dec: dict):
+        set_fields = {"status": "CANCELLED", "payment_status": "CANCELLED", "locked": True, "updated_at": now}
+        if reason:
+            set_fields["notes"] = (dec.get("notes") or "") + f"\n[VOID] {reason}"
+        return set_fields, None
+    await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_VOID", "shop_bill", str(raw["_id"]), details={"reason": reason})
     return _dec(await shop_bills_collection.find_one({"_id": raw["_id"]}))
@@ -2968,9 +3098,12 @@ async def expire_old(
     async for raw in shop_bills_collection.find(scoped_query({"outstanding_amount": {"$gt": 0}, "payment_status": {"$in": ["PENDING", "PARTIALLY_PAID"]}}, laundry_id)):
         doc = _dec(raw); created = _as_dt(doc.get("created_at"))
         if created is not None and created < cutoff:
-            merged = {k: v for k, v in doc.items() if k not in ("id", "_id")}
-            merged["payment_status"] = "OVERDUE"
-            await shop_bills_collection.update_one(owned_filter(raw["_id"], laundry_id), {"$set": _enc(merged)})
+            def _build(dec: dict):
+                return {"payment_status": "OVERDUE"}, None
+            try:
+                await _cas_update_shop_bill(raw, _build)
+            except HTTPException:
+                continue
             v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
             expired += 1
     await log_audit(current_user.get("auth_id", "system"), "BILL_EXPIRE_OLD", "shop_bill", "batch", {"expired": expired, "max_days": max_days})
