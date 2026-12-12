@@ -41,7 +41,15 @@ def _default_collection():
     """
     from ..database.main_db import rate_limit_counters_collection
 
-    return rate_limit_counters_collection() if callable(rate_limit_counters_collection) else rate_limit_counters_collection
+    handle = rate_limit_counters_collection
+    if callable(handle):
+        try:
+            return handle()
+        except TypeError:
+            # The imported name is already a Collection instance in some
+            # deployments; calling it is not supported there.
+            return handle
+    return handle
 
 
 class _MemoryFallback:
