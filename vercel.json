@@ -15,7 +15,7 @@
   "crons": [
     {
       "path": "/cron/sync-drain",
-      "schedule": "*/5 * * * *"
+      "schedule": "0 18 * * *"
     }
   ]
 }
