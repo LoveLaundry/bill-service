@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from ..app_time import UTC, add_months, day_bounds, lkt, month_start, today
+from ..money import money
 from ..auth_helper import get_current_user, require_capability
 from ..tenancy import LOVE_LAUNDRY_ID, owned_filter, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, get_search_token
@@ -588,13 +589,13 @@ async def get_client_summary(
             "pending_items": pending_items_sum,
             "open_mismatches": open_mismatches,
             "pending_bills": pending_bills_count,
-            "total_billed": round(total_billed, 2),
-            "total_paid": round(total_paid, 2),
-            "outstanding_amount": round(outstanding_amt, 2),
+            "total_billed": money(total_billed),
+            "total_paid": money(total_paid),
+            "outstanding_amount": money(outstanding_amt),
             "total_shop_bills": len(shop_bills),
-            "total_shop_billed": round(total_shop_billed, 2),
-            "total_shop_paid": round(total_shop_paid, 2),
-            "shop_outstanding": round(shop_outstanding, 2),
+            "total_shop_billed": money(total_shop_billed),
+            "total_shop_paid": money(total_shop_paid),
+            "shop_outstanding": money(shop_outstanding),
             "pending_shop_bills": pending_shop_bills,
         },
         "gatepasses": gps,
@@ -762,9 +763,9 @@ async def get_client_wise_report(current_user: dict = Depends(require_capability
         creturned = client_returned.get(c_label, {})
         total_returned = sum(creturned.values())
         stats["total_pending"] = max(0, stats["total_received"] - stats["total_delivered"] + total_returned)
-        stats["total_billed"] = round(stats["total_billed"], 2)
-        stats["paid_amount"] = round(stats["paid_amount"], 2)
-        stats["outstanding"] = round(stats["outstanding"], 2)
+        stats["total_billed"] = money(stats["total_billed"])
+        stats["paid_amount"] = money(stats["paid_amount"])
+        stats["outstanding"] = money(stats["outstanding"])
         items_list = list(stats.pop("items_detail").values())
         for it in items_list:
             it_key = f"{it['item_name']}||{it['specification']}" if it["specification"] else it["item_name"]
@@ -969,10 +970,10 @@ async def get_billing_report(
             pass
 
     return {
-        "total_sales": round(total_sales, 2),
-        "pending_bills_amount": round(pending_amount, 2),
-        "paid_bills_amount": round(paid_amount, 2),
-        "outstanding_amount": round(outstanding_amt, 2),
+        "total_sales": money(total_sales),
+        "pending_bills_amount": money(pending_amount),
+        "paid_bills_amount": money(paid_amount),
+        "outstanding_amount": money(outstanding_amt),
     }
 
 
@@ -1256,9 +1257,9 @@ def aggregate(bills, gate_passes, deliveries, period, returned_by_gp=None):
         elif b["payment_status"] != "CANCELLED":
             st["PENDING"] += amt
     payment_status = [
-        {"name": "Paid", "value": round(st["PAID"], 2), "color": "#16A34A"},
-        {"name": "Partial", "value": round(st["PARTIAL"], 2), "color": "#F59E0B"},
-        {"name": "Unpaid", "value": round(st["PENDING"], 2), "color": "#DC2626"},
+        {"name": "Paid", "value": money(st["PAID"]), "color": "#16A34A"},
+        {"name": "Partial", "value": money(st["PARTIAL"]), "color": "#F59E0B"},
+        {"name": "Unpaid", "value": money(st["PENDING"]), "color": "#DC2626"},
     ]
     payment_status = [s for s in payment_status if s["value"] > 0]
 
@@ -1290,11 +1291,11 @@ def aggregate(bills, gate_passes, deliveries, period, returned_by_gp=None):
     pending_gps = pending_gps[:6]
 
     return {
-        "revenue": round(revenue, 2),
-        "collected": round(collected, 2),
-        "outstanding": round(outstanding, 2),
-        "collectionRate": round(collection_rate, 2),
-        "avgBill": round(avg, 2),
+        "revenue": money(revenue),
+        "collected": money(collected),
+        "outstanding": money(outstanding),
+        "collectionRate": money(collection_rate),
+        "avgBill": money(avg),
         "billCount": bill_count,
         "paidBills": paid,
         "partialBills": partial,
@@ -1414,11 +1415,11 @@ async def outstanding_aging(
             buckets["over_90"] += outstanding
 
     return {
-        "current": round(buckets["current"], 2),
-        "30_day": round(buckets["30_day"], 2),
-        "60_day": round(buckets["60_day"], 2),
-        "90_day": round(buckets["90_day"], 2),
-        "over_90": round(buckets["over_90"], 2),
+        "current": money(buckets["current"]),
+        "30_day": money(buckets["30_day"]),
+        "60_day": money(buckets["60_day"]),
+        "90_day": money(buckets["90_day"]),
+        "over_90": money(buckets["over_90"]),
     }
 
 
@@ -1463,8 +1464,8 @@ async def yearly_trend(
             month_index[key]["bills"] += 1
 
     for m in months:
-        m["revenue"] = round(m["revenue"], 2)
-        m["collected"] = round(m["collected"], 2)
+        m["revenue"] = money(m["revenue"])
+        m["collected"] = money(m["collected"])
 
     return months
 

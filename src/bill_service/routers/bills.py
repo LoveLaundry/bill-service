@@ -31,6 +31,13 @@ from ..services.transaction_events import build_item_delta, record_event, EVENT_
 from ..services.verification_service import attach_verification_to
 from pydantic import BaseModel
 from ..app_time import day_query, day_query_end, wall_clock
+from ..money import (
+    add as money_add,
+    bill_totals,
+    money,
+    mul2,
+    sub as money_sub,
+)
 from ..models import (
     BillCreate,
     BillItemIn,
@@ -492,7 +499,7 @@ async def create_bill(
 
                 price_info = price_map.get(name, {"price": input_item.unit_price, "category": input_item.category})
                 unit_price = price_info["price"]
-                line_total = round(unit_price * qty, 2)
+                line_total = mul2(unit_price, qty)
                 bill_items_to_save.append(
                     {
                         "item_name": name,
@@ -514,7 +521,7 @@ async def create_bill(
                         detail=f"Pricing rule for item '{name}' not defined in the quotation.",
                     )
                 unit_price = price_info["price"]
-                line_total = round(unit_price * billable_qty, 2)
+                line_total = mul2(unit_price, billable_qty)
                 bill_items_to_save.append(
                     {
                         "item_name": name,
@@ -609,7 +616,7 @@ async def create_bill(
                     {"price": input_item.unit_price, "category": input_item.category},
                 )
                 unit_price = price_info["price"]
-                line_total = round(unit_price * qty, 2)
+                line_total = mul2(unit_price, qty)
                 bill_items_to_save.append(
                     {
                         "item_name": name,
@@ -635,7 +642,7 @@ async def create_bill(
                         ),
                     )
                 unit_price = price_info["price"]
-                line_total = round(unit_price * qty, 2)
+                line_total = mul2(unit_price, qty)
                 bill_items_to_save.append(
                     {
                         "item_name": name,
@@ -661,7 +668,7 @@ async def create_bill(
             name = input_item.item_name
             price_info = price_map.get(name, {"price": input_item.unit_price, "category": input_item.category})
             unit_price = price_info["price"]
-            line_total = round(unit_price * input_item.quantity, 2)
+            line_total = mul2(unit_price, input_item.quantity)
             bill_items_to_save.append(
                 {
                     "item_name": name,
@@ -680,20 +687,21 @@ async def create_bill(
             detail="No billable items found. Everything in these deliveries might have already been billed.",
         )
 
-    # 3. Calculate Totals
-    total_quantity = sum(x["quantity"] for x in bill_items_to_save)
-    total_amount = round(sum(x["line_total"] for x in bill_items_to_save), 2)
-
+    # 3. Calculate Totals — single bill-totals function (Decimal, 2 dp).
+    totals = bill_totals(
+        bill_items_to_save,
+        discounts=payload.discounts or 0.0,
+        transport_fee=payload.transport_fee or 0.0,
+        taxes=payload.taxes or 0.0,
+        additional_charges=payload.additional_charges or 0.0,
+    )
+    total_quantity = totals["total_quantity"]
+    total_amount = totals["total_amount"]
     discounts = payload.discounts or 0.0
     transport_fee = payload.transport_fee or 0.0
     taxes = payload.taxes or 0.0
     additional_charges = payload.additional_charges or 0.0
-
-    grand_total = round(
-        total_amount - discounts + transport_fee + taxes + additional_charges, 2
-    )
-    if grand_total < 0:
-        grand_total = 0.0
+    grand_total = totals["grand_total"]
 
     now = datetime.now(timezone.utc)
     payment_status = "PAID" if payload.instant else "DRAFT"
@@ -1282,7 +1290,7 @@ async def edit_bill(
         if val is not None:
             update_fields[field] = val
 
-    # Recalculate totals from items (new or existing)
+    # Recalculate totals from items (new or existing) — single bill-totals fn.
     if payload.items is not None:
         items_out = []
         for item in payload.items:
@@ -1291,29 +1299,28 @@ async def edit_bill(
                 "category": item.category,
                 "unit_price": item.unit_price,
                 "quantity": item.quantity,
-                "line_total": round(item.unit_price * item.quantity, 2),
+                "line_total": mul2(item.unit_price, item.quantity),
             })
-        total_amount = sum(i["line_total"] for i in items_out)
     else:
         items_out = dec.get("items") or []
-        total_amount = dec.get("total_amount", 0) or 0
 
-    # Always recalculate grand_total from (possibly updated) fees + total_amount
-    grand_total = (
-        total_amount
-        - (update_fields.get("discounts", dec.get("discounts", 0)) or 0)
-        + (update_fields.get("transport_fee", dec.get("transport_fee", 0)) or 0)
-        + (update_fields.get("taxes", dec.get("taxes", 0)) or 0)
-        + (update_fields.get("additional_charges", dec.get("additional_charges", 0)) or 0)
+    totals = bill_totals(
+        items_out,
+        discounts=update_fields.get("discounts", dec.get("discounts", 0)),
+        transport_fee=update_fields.get("transport_fee", dec.get("transport_fee", 0)),
+        taxes=update_fields.get("taxes", dec.get("taxes", 0)),
+        additional_charges=update_fields.get(
+            "additional_charges", dec.get("additional_charges", 0)
+        ),
+        total_amount=dec.get("total_amount") if payload.items is None else None,
     )
     # Clamp exactly like create_bill does, so a discount larger than the
-    # subtotal can never store a negative invoice total.
-    grand_total = round(grand_total, 2)
-    if grand_total < 0:
-        grand_total = 0.0
+    # subtotal can never store a negative invoice total (bill_totals clamps).
+    grand_total = totals["grand_total"]
+    total_amount = totals["total_amount"]
 
     paid = dec.get("paid_amount", 0) or 0
-    outstanding = round(grand_total - paid, 2)
+    outstanding = money_sub(grand_total, paid)
     if outstanding < 0:
         outstanding = 0.0
     payment_status = dec.get("payment_status", "DRAFT")
@@ -1332,8 +1339,8 @@ async def edit_bill(
     merged = {**dec, **update_fields}
     if payload.items is not None:
         merged["items"] = items_out
-    merged["total_amount"] = round(total_amount, 2)
-    merged["total_quantity"] = sum(i["quantity"] for i in items_out)
+    merged["total_amount"] = total_amount
+    merged["total_quantity"] = totals["total_quantity"]
     merged["grand_total"] = grand_total
     merged["outstanding_amount"] = outstanding
     merged["payment_status"] = payment_status
@@ -1430,9 +1437,9 @@ async def _reserve_bill_payment(oid: ObjectId, amount: float, now: datetime) -> 
                 status_code=400, detail="Cannot record payments on a cancelled bill."
             )
 
-        paid_amount = round(float(dec_bill.get("paid_amount") or 0), 2)
-        grand_total = round(float(dec_bill["grand_total"]), 2)
-        outstanding = round(grand_total - paid_amount, 2)
+        paid_amount = money(dec_bill.get("paid_amount") or 0)
+        grand_total = money(dec_bill["grand_total"])
+        outstanding = money_sub(grand_total, paid_amount)
         if outstanding < 0:
             outstanding = 0.0
         if amount > outstanding + 0.01:
@@ -1441,8 +1448,8 @@ async def _reserve_bill_payment(oid: ObjectId, amount: float, now: datetime) -> 
                 detail=f"Payment amount of {amount} exceeds outstanding block of {outstanding}.",
             )
 
-        new_paid = round(paid_amount + amount, 2)
-        new_outstanding = round(grand_total - new_paid, 2)
+        new_paid = money_add(paid_amount, amount)
+        new_outstanding = money_sub(grand_total, new_paid)
         if new_outstanding < 0.01:
             new_outstanding = 0.0
             new_status = "PAID"
@@ -1481,10 +1488,10 @@ async def _rollback_bill_payment(oid: ObjectId, amount: float, prior_status: str
             raise RuntimeError("Bill disappeared while restoring its payment balance")
 
         dec_bill = _serialize(doc)
-        paid_amount = round(float(dec_bill.get("paid_amount") or 0), 2)
-        grand_total = round(float(dec_bill["grand_total"]), 2)
-        restored_paid = max(0.0, round(paid_amount - amount, 2))
-        restored_outstanding = round(grand_total - restored_paid, 2)
+        paid_amount = money(dec_bill.get("paid_amount") or 0)
+        grand_total = money(dec_bill["grand_total"])
+        restored_paid = max(0.0, money_sub(paid_amount, amount))
+        restored_outstanding = money_sub(grand_total, restored_paid)
         if restored_outstanding < 0.01:
             restored_outstanding = 0.0
             restored_status = "PAID"
@@ -1724,7 +1731,7 @@ async def reverse_payment(
     if claim.modified_count == 0:
         raise HTTPException(status_code=409, detail="This payment has already been reversed")
 
-    amount = round(float(payment["amount"]), 2)
+    amount = money(payment["amount"])
     try:
         restored = None
         for _ in range(20):
@@ -1733,10 +1740,10 @@ async def reverse_payment(
                 raise RuntimeError("Bill disappeared while reversing a payment")
 
             bill_now = _serialize(current)
-            paid = round(float(bill_now.get("paid_amount") or 0), 2)
-            new_paid = max(0.0, round(paid - amount, 2))
-            total = round(float(bill_now["grand_total"]), 2)
-            outstanding = round(total - new_paid, 2)
+            paid = money(bill_now.get("paid_amount") or 0)
+            new_paid = max(0.0, money_sub(paid, amount))
+            total = money(bill_now["grand_total"])
+            outstanding = money_sub(total, new_paid)
             if outstanding < 0.01:
                 outstanding = 0.0
             if outstanding == 0.0:

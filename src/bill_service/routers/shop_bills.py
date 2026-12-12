@@ -22,6 +22,14 @@ from ..database.main_db import (
     shop_bills_collection,
     legacy_invoices_collection,
 )
+from ..money import (
+    add as money_add,
+    bill_totals,
+    item_line_total,
+    money,
+    sub as money_sub,
+    sum_amounts,
+)
 from ..models import (
     BillTemplateCreate,
     ShopBillBulkStatus,
@@ -178,18 +186,8 @@ def _as_dt(value):
 
 
 def _calc_item_line_total(item: dict) -> float:
-    """Compute line total for a single bill item."""
-    unit_price = item.get("unit_price", 0)
-    quantity = item.get("quantity", 0)
-    discount = item.get("discount", 0) or 0
-    discount_type = item.get("discount_type", "FIXED")
-
-    raw = unit_price * quantity
-    if discount_type == "PERCENT":
-        discount_amt = round(raw * discount / 100, 2)
-    else:
-        discount_amt = min(discount, raw)
-    return round(raw - discount_amt, 2)
+    """Compute line total for a single bill item (Decimal, 2 dp)."""
+    return item_line_total(item)
 
 
 def _prepare_items(items: list) -> None:
@@ -202,16 +200,12 @@ def _prepare_items(items: list) -> None:
 
 def _calc_totals(items: list, discounts: float = 0, transport_fee: float = 0, taxes: float = 0) -> dict:
     """Compute aggregate totals from items and optional fee/tax overrides."""
-    total_quantity = sum(i.get("quantity", 0) for i in items)
-    total_amount = round(sum(i.get("line_total", 0) for i in items), 2)
-    grand_total = round(total_amount - (discounts or 0) + (transport_fee or 0) + (taxes or 0), 2)
-    if grand_total < 0:
-        grand_total = 0.0
-    return {
-        "total_quantity": total_quantity,
-        "total_amount": total_amount,
-        "grand_total": grand_total,
-    }
+    return bill_totals(
+        items,
+        discounts=discounts,
+        transport_fee=transport_fee,
+        taxes=taxes,
+    )
 
 
 def _clamp_paid(requested, grand_total: float) -> float:
@@ -229,7 +223,7 @@ def _clamp_paid(requested, grand_total: float) -> float:
         return 0.0
     if amount != amount or amount in (float("inf"), float("-inf")):
         return 0.0
-    return round(min(max(amount, 0.0), max(grand_total, 0.0)), 2)
+    return money(min(max(amount, 0.0), max(grand_total, 0.0)))
 
 
 # Fields whose concurrent change must invalidate an in-flight read-modify-
@@ -334,7 +328,7 @@ def _build_bill_doc(body: dict, bill_number: str, now: datetime) -> dict:
         "status": body.get("status", "PENDING"),
         "payment_status": body.get("payment_status", "DRAFT"),
         "paid_amount": paid_amount,
-        "outstanding_amount": round(grand_total - paid_amount, 2),
+        "outstanding_amount": money_sub(grand_total, paid_amount),
         "notes": body.get("notes"),
         "notes_history": [],
         "delivery_date": body.get("delivery_date"),
@@ -400,7 +394,7 @@ async def _generate_legacy_invoice_number(now: datetime) -> str:
 
 def _calc_legacy_grand_total(entries: list) -> float:
     """Sum entry amounts for a legacy invoice."""
-    return round(sum(float(e.get("amount", 0) or 0) for e in entries), 2)
+    return sum_amounts(float(e.get("amount", 0) or 0) for e in entries)
 
 
 def _legacy_entry_stats(entries: list) -> dict:
@@ -829,8 +823,8 @@ async def update_bill(
         update_fields["total_quantity"] = totals["total_quantity"]
         update_fields["total_amount"] = totals["total_amount"]
         update_fields["grand_total"] = totals["grand_total"]
-        update_fields["outstanding_amount"] = round(
-            totals["grand_total"] - dec.get("paid_amount", 0), 2
+        update_fields["outstanding_amount"] = money_sub(
+            totals["grand_total"], dec.get("paid_amount", 0)
         )
         update_fields["updated_at"] = now
         return update_fields, None
@@ -1002,8 +996,8 @@ async def record_payment(
         if payload.amount > outstanding + 0.01:
             raise HTTPException(status_code=400, detail=f"Payment amount {payload.amount} exceeds outstanding {outstanding}")
 
-        new_paid = round(dec.get("paid_amount", 0) + payload.amount, 2)
-        new_outstanding = round(dec.get("grand_total", 0) - new_paid, 2)
+        new_paid = money_add(dec.get("paid_amount", 0), payload.amount)
+        new_outstanding = money_sub(dec.get("grand_total", 0), new_paid)
         if new_outstanding < 0.01:
             new_outstanding = 0.0
             new_payment_status = "PAID"
@@ -1077,7 +1071,7 @@ async def split_bill(
             "total_quantity": remaining_totals["total_quantity"],
             "total_amount": remaining_totals["total_amount"],
             "grand_total": remaining_totals["grand_total"],
-            "outstanding_amount": round(remaining_totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "outstanding_amount": money_sub(remaining_totals["grand_total"], dec.get("paid_amount", 0)),
             "updated_at": now,
         }
         moved_items.clear()
@@ -1175,7 +1169,7 @@ async def merge_bills(
             "total_quantity": totals["total_quantity"],
             "total_amount": totals["total_amount"],
             "grand_total": totals["grand_total"],
-            "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)),
             "updated_at": now,
         }, None
 
@@ -1591,7 +1585,7 @@ async def add_item(
             "total_quantity": totals["total_quantity"],
             "total_amount": totals["total_amount"],
             "grand_total": totals["grand_total"],
-            "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)),
             "updated_at": now,
         }, None
 
@@ -1636,7 +1630,7 @@ async def remove_item(
             "total_quantity": totals["total_quantity"],
             "total_amount": totals["total_amount"],
             "grand_total": totals["grand_total"],
-            "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2),
+            "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)),
             "updated_at": now,
         }, None
 
@@ -1677,9 +1671,9 @@ async def stats_overview(
 
     return {
         "total_bills": r["total_bills"],
-        "total_revenue": round(r["total_revenue"], 2),
-        "total_paid": round(r["total_paid"], 2),
-        "total_outstanding": round(r["total_outstanding"], 2),
+        "total_revenue": money(r["total_revenue"]),
+        "total_paid": money(r["total_paid"]),
+        "total_outstanding": money(r["total_outstanding"]),
         "status_counts": status_counts,
     }
 
@@ -1690,7 +1684,7 @@ async def stats_by_status(
 ):
     result = []
     async for doc in shop_bills_collection.aggregate([match_stage(resolve_laundry_id(current_user)), {"$group": {"_id": "$status", "count": {"$sum": 1}, "total": {"$sum": "$grand_total"}}}]):
-        result.append({"status": doc["_id"], "count": doc["count"], "total": round(doc["total"], 2)})
+        result.append({"status": doc["_id"], "count": doc["count"], "total": money(doc["total"])})
     return {"items": result, "counts": result}
 
 
@@ -1711,8 +1705,8 @@ async def stats_by_client(
         result.append({
             "client_name_search": doc["_id"],
             "bill_count": doc["count"],
-            "total_revenue": round(doc["total"], 2),
-            "total_paid": round(doc["paid"], 2),
+            "total_revenue": money(doc["total"]),
+            "total_paid": money(doc["paid"]),
         })
     return {"items": result}
 
@@ -1741,8 +1735,8 @@ async def stats_revenue(
         result.append({
             "year": doc["_id"]["year"],
             "month": doc["_id"]["month"],
-            "revenue": round(doc["revenue"], 2),
-            "paid": round(doc["paid"], 2),
+            "revenue": money(doc["revenue"]),
+            "paid": money(doc["paid"]),
             "bill_count": doc["count"],
         })
     return {"items": result}
@@ -1760,9 +1754,9 @@ async def payment_summary(
         result.append({
             "payment_status": doc["_id"],
             "count": doc["count"],
-            "total": round(doc["total"], 2),
-            "paid": round(doc["paid"], 2),
-            "total_outstanding": round(doc["total"] - doc["paid"], 2),
+            "total": money(doc["total"]),
+            "paid": money(doc["paid"]),
+            "total_outstanding": money(doc["total"] - doc["paid"]),
         })
     return {"items": result, "summary": result}
 
@@ -1975,7 +1969,7 @@ async def search_clients(
             found[key]["total_revenue"] += d.get("grand_total", 0)
     items = sorted(found.values(), key=lambda x: x["total_revenue"], reverse=True)[:limit]
     for it in items:
-        it["total_revenue"] = round(it["total_revenue"], 2)
+        it["total_revenue"] = money(it["total_revenue"])
     return {"items": items, "total": len(items)}
 
 
@@ -2016,9 +2010,9 @@ async def client_statement(
     return {
         "client_name": client_name,
         "total_bills": total_bills,
-        "total_revenue": round(total_revenue, 2),
-        "total_paid": round(total_paid, 2),
-        "total_outstanding": round(total_revenue - total_paid, 2),
+        "total_revenue": money(total_revenue),
+        "total_paid": money(total_paid),
+        "total_outstanding": money_sub(total_revenue, total_paid),
         "bills": bills,
     }
 
@@ -2139,17 +2133,17 @@ async def dashboard_summary(
 
     return {
         "total_bills": total_bills,
-        "total_revenue": round(total_revenue, 2),
-        "total_outstanding": round(outstanding, 2),
+        "total_revenue": money(total_revenue),
+        "total_outstanding": money(outstanding),
         "period_days": days,
         "period_bills": period_count,
-        "period_revenue": round(period_revenue, 2),
+        "period_revenue": money(period_revenue),
         "overdue_count": overdue_count,
-        "overdue_amount": round(overdue_amount, 2),
-        "today": {"count": int(today_count), "revenue": round(today_revenue, 2)},
-        "this_week": {"count": int(week_count), "revenue": round(week_revenue, 2)},
-        "this_month": {"count": int(month_count), "revenue": round(month_revenue, 2)},
-        "outstanding": round(outstanding, 2),
+        "overdue_amount": money(overdue_amount),
+        "today": {"count": int(today_count), "revenue": money(today_revenue)},
+        "this_week": {"count": int(week_count), "revenue": money(week_revenue)},
+        "this_month": {"count": int(month_count), "revenue": money(month_revenue)},
+        "outstanding": money(outstanding),
     }
 
 
@@ -2164,7 +2158,7 @@ async def update_transport_fee(bill_id: str, body: dict = Body(...), current_use
     def _build(dec: dict):
         if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
         totals = _calc_totals(dec.get("items", []), dec.get("discounts", 0), new_fee, dec.get("taxes", 0))
-        return {"transport_fee": new_fee, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+        return {"transport_fee": new_fee, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)), "updated_at": now}, None
     await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_TRANSPORT_FEE", "shop_bill", bill_id, {"transport_fee": new_fee})
@@ -2177,7 +2171,7 @@ async def update_taxes(bill_id: str, body: dict = Body(...), current_user: dict 
     def _build(dec: dict):
         if dec.get("locked"): raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
         totals = _calc_totals(dec.get("items", []), dec.get("discounts", 0), dec.get("transport_fee", 0), new_taxes)
-        return {"taxes": new_taxes, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+        return {"taxes": new_taxes, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)), "updated_at": now}, None
     await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_TAXES", "shop_bill", bill_id, {"taxes": new_taxes})
@@ -2196,7 +2190,7 @@ async def update_item(bill_id: str, item_index: int, body: dict = Body(...), cur
             if f in body: item[f] = body[f]
         item["line_total"] = _calc_item_line_total(item); _prepare_items(items)
         totals = _calc_totals(items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
-        return {"items": items, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+        return {"items": items, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)), "updated_at": now}, None
     await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ITEM_UPDATE", "shop_bill", bill_id, {"item_index": item_index})
@@ -2354,7 +2348,7 @@ async def daily_summary(date: Optional[str] = Query(None), current_user: dict = 
     target = parse_day(date) if date else today()
     start, end = day_bounds(target)
     result = await shop_bills_collection.aggregate([{"$match": {**{"created_at": {"$gte": start, "$lt": end}}, **laundry_match(resolve_laundry_id(current_user))}}, {"$group": {"_id": "$status", "count": {"$sum": 1}, "total": {"$sum": "$grand_total"}}}]).to_list(length=20)
-    return {"date": start.strftime("%Y-%m-%d"), "total_bills": sum(r["count"] for r in result), "total_revenue": round(sum(r["total"] for r in result), 2)}
+    return {"date": start.strftime("%Y-%m-%d"), "total_bills": sum(r["count"] for r in result), "total_revenue": sum_amounts(r["total"] for r in result)}
 
 @router.get("/stats/weekly")
 async def weekly_summary(current_user: dict = Depends(require_capability("bill:read"))):
@@ -2364,7 +2358,7 @@ async def weekly_summary(current_user: dict = Depends(require_capability("bill:r
         # $dayOfWeek is UTC-only, so bucket on a Sri Lankan-local date string.
         {"$group": {"_id": {"day": {"$dateToString": {"format": "%Y-%m-%d", "date": "$created_at", "timezone": MONGO_TIME_ZONE}}}, "count": {"$sum": 1}, "total": {"$sum": "$grand_total"}}},
     ]).to_list(length=7)
-    return {"week_start": start.strftime("%Y-%m-%d"), "total_bills": sum(r["count"] for r in result), "total_revenue": round(sum(r["total"] for r in result), 2)}
+    return {"week_start": start.strftime("%Y-%m-%d"), "total_bills": sum(r["count"] for r in result), "total_revenue": sum_amounts(r["total"] for r in result)}
 
 @router.get("/stats/monthly")
 async def monthly_summary(year: Optional[int] = Query(None), month: Optional[int] = Query(None), current_user: dict = Depends(require_capability("bill:read"))):
@@ -2372,7 +2366,7 @@ async def monthly_summary(year: Optional[int] = Query(None), month: Optional[int
     start, end = month_bounds(y, m)
     result = await shop_bills_collection.aggregate([{"$match": {**{"created_at": {"$gte": start, "$lt": end}}, **laundry_match(resolve_laundry_id(current_user))}}, {"$group": {"_id": None, "count": {"$sum": 1}, "revenue": {"$sum": "$grand_total"}, "paid": {"$sum": "$paid_amount"}}}]).to_list(length=1)
     r = result[0] if result else {"count": 0, "revenue": 0, "paid": 0}
-    return {"year": y, "month": m, "total_bills": r["count"], "total_revenue": round(r["revenue"], 2), "total_paid": round(r["paid"], 2), "outstanding": round(r["revenue"] - r["paid"], 2)}
+    return {"year": y, "month": m, "total_bills": r["count"], "total_revenue": money(r["revenue"]), "total_paid": money(r["paid"]), "outstanding": money_sub(r["revenue"], r["paid"])}
 
 @router.get("/stats/yearly")
 async def yearly_summary(year: Optional[int] = Query(None), current_user: dict = Depends(require_capability("bill:read"))):
@@ -2383,7 +2377,7 @@ async def yearly_summary(year: Optional[int] = Query(None), current_user: dict =
         {"$group": {"_id": {"month": {"$dateToString": {"format": "%m", "date": "$created_at", "timezone": MONGO_TIME_ZONE}}}, "count": {"$sum": 1}, "revenue": {"$sum": "$grand_total"}, "paid": {"$sum": "$paid_amount"}}},
     ]).to_list(length=12)
     total, rev, paid = sum(r["count"] for r in result), sum(r["revenue"] for r in result), sum(r["paid"] for r in result)
-    return {"year": y, "total_bills": total, "total_revenue": round(rev, 2), "total_paid": round(paid, 2), "outstanding": round(rev - paid, 2)}
+    return {"year": y, "total_bills": total, "total_revenue": money(rev), "total_paid": money(paid), "outstanding": money_sub(rev, paid)}
 
 @router.get("/client-loyalty/{client_name}")
 async def loyalty(client_name: str, current_user: dict = Depends(require_capability("bill:read"))):
@@ -2393,7 +2387,7 @@ async def loyalty(client_name: str, current_user: dict = Depends(require_capabil
         if dt:
             if fb is None or dt < fb: fb = dt
             if lb is None or dt > lb: lb = dt
-    return {"client_name": client_name, "total_bills": total_bills, "total_spent": round(total_spent, 2), "first_bill_date": fb, "last_bill_date": lb, "avg_bill": round(total_spent / total_bills, 2) if total_bills > 0 else 0}
+    return {"client_name": client_name, "total_bills": total_bills, "total_spent": money(total_spent), "first_bill_date": fb, "last_bill_date": lb, "avg_bill": money(total_spent / total_bills) if total_bills > 0 else 0}
 
 @router.get("/templates/{template_id}/usage")
 async def tpl_usage(template_id: str, current_user: dict = Depends(require_capability("bill:read"))):
@@ -2506,14 +2500,14 @@ async def bulk_print(
 
 @router.post("/calculate-tax")
 async def calc_tax(body: dict = Body(...), current_user: dict = Depends(require_capability("bill:read"))):
-    sub, rate = body.get("subtotal", 0), body.get("tax_rate", 0); amt = round(sub * rate / 100, 2)
-    return {"subtotal": sub, "tax_rate": rate, "tax_amount": amt, "total": round(sub + amt, 2)}
+    sub, rate = body.get("subtotal", 0), body.get("tax_rate", 0); amt = money(sub * rate / 100)
+    return {"subtotal": sub, "tax_rate": rate, "tax_amount": amt, "total": money_add(sub, amt)}
 
 @router.post("/calculate-discount")
 async def calc_disc(body: dict = Body(...), current_user: dict = Depends(require_capability("bill:read"))):
     sub, disc, dt = body.get("subtotal", 0), body.get("discount", 0), body.get("discount_type", "FIXED")
-    amt = round(sub * disc / 100, 2) if dt == "PERCENT" else disc
-    return {"subtotal": sub, "discount": disc, "discount_type": dt, "discount_amount": amt, "total": round(sub - amt, 2)}
+    amt = money(sub * disc / 100) if dt == "PERCENT" else disc
+    return {"subtotal": sub, "discount": disc, "discount_type": dt, "discount_amount": amt, "total": money_sub(sub, amt)}
 
 @router.post("/batch-create", status_code=201)
 async def batch(body: dict = Body(...), current_user: dict = Depends(require_capability("bill:write"))):
@@ -2638,7 +2632,7 @@ async def csv_ids(body: dict = Body(...), current_user: dict = Depends(require_c
 async def projection(days: int = Query(30, ge=1, le=90), current_user: dict = Depends(require_capability("bill:read"))):
     total = 0.0
     async for raw in shop_bills_collection.find(scoped_query({"outstanding_amount": {"$gt": 0}, "status": {"$ne": "CANCELLED"}}, resolve_laundry_id(current_user))): total += _dec(raw).get("outstanding_amount", 0)
-    return {"total_outstanding": round(total, 2), "projected_days": days, "avg_daily_collection": round(total / days, 2) if days > 0 else 0}
+    return {"total_outstanding": money(total), "projected_days": days, "avg_daily_collection": money(total / days) if days > 0 else 0}
 
 @router.post("/{bill_id}/refund")
 async def refund(bill_id: str, body: dict = Body(...), current_user: dict = Depends(require_capability("payment:write"))):
@@ -2646,9 +2640,9 @@ async def refund(bill_id: str, body: dict = Body(...), current_user: dict = Depe
     now = datetime.now(timezone.utc); amt = body.get("amount", 0)
     def _build(dec: dict):
         new_paid = max(0, dec.get("paid_amount", 0) - amt)
-        outstanding = round(dec.get("grand_total", 0) - new_paid, 2)
+        outstanding = money_sub(dec.get("grand_total", 0), new_paid)
         return {
-            "paid_amount": round(new_paid, 2),
+            "paid_amount": money(new_paid),
             "outstanding_amount": outstanding,
             "payment_status": "PAID" if outstanding <= 0.01 else "PARTIALLY_PAID" if new_paid > 0 else "PENDING",
             "notes": (dec.get("notes") or "") + f"\n[REFUND] Rs. {amt:,.2f}",
@@ -2682,7 +2676,7 @@ async def bulk_items(bill_id: str, body: dict = Body(...), current_user: dict = 
                     if f in u: items[idx][f] = u[f]
                 items[idx]["line_total"] = _calc_item_line_total(items[idx])
         _prepare_items(items); totals = _calc_totals(items, dec.get("discounts", 0), dec.get("transport_fee", 0), dec.get("taxes", 0))
-        return {"items": items, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+        return {"items": items, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)), "updated_at": now}, None
     await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_ITEMS_BULK_UPDATE", "shop_bill", bill_id, {"count": len(body.get("items", []))})
@@ -2692,7 +2686,7 @@ async def bulk_items(bill_id: str, body: dict = Body(...), current_user: dict = 
 async def export_summary(current_user: dict = Depends(require_capability("bill:read"))):
     result = await shop_bills_collection.aggregate([match_stage(resolve_laundry_id(current_user)), {"$group": {"_id": None, "total_bills": {"$sum": 1}, "total_revenue": {"$sum": "$grand_total"}, "total_paid": {"$sum": "$paid_amount"}, "total_outstanding": {"$sum": "$outstanding_amount"}}}]).to_list(length=1)
     r = result[0] if result else {"total_bills": 0, "total_revenue": 0, "total_paid": 0, "total_outstanding": 0}
-    return {"total_bills": r["total_bills"], "total_revenue": round(r["total_revenue"], 2), "total_paid": round(r["total_paid"], 2), "total_outstanding": round(r["total_outstanding"], 2), "exported_at": datetime.now(timezone.utc).isoformat()}
+    return {"total_bills": r["total_bills"], "total_revenue": money(r["total_revenue"]), "total_paid": money(r["total_paid"]), "total_outstanding": money(r["total_outstanding"]), "exported_at": datetime.now(timezone.utc).isoformat()}
 
 @router.get("/info")
 async def api_info(current_user: dict = Depends(require_capability("bill:read"))):
@@ -2918,8 +2912,8 @@ async def collection_rate(current_user: dict = Depends(require_capability("bill:
     total_revenue = 0.0; total_paid = 0.0
     async for doc in shop_bills_collection.find(scoped_query({}, resolve_laundry_id(current_user))):
         d = _dec(doc); total_revenue += d.get("grand_total", 0) or 0; total_paid += d.get("paid_amount", 0) or 0
-    rate = round((total_paid / total_revenue) * 100, 2) if total_revenue > 0 else 0.0
-    return {"total_revenue": round(total_revenue, 2), "total_paid": round(total_paid, 2), "collection_rate": rate}
+    rate = money((total_paid / total_revenue) * 100) if total_revenue > 0 else 0.0
+    return {"total_revenue": money(total_revenue), "total_paid": money(total_paid), "collection_rate": rate}
 
 
 @router.get("/stats/monthly-trends")
@@ -2940,7 +2934,7 @@ async def monthly_trends(
         b["paid"] += d.get("paid_amount", 0) or 0
     ordered = sorted(buckets.values(), key=lambda x: x["month"], reverse=True)[:months]
     for b in ordered:
-        b["revenue"] = round(b["revenue"], 2); b["paid"] = round(b["paid"], 2)
+        b["revenue"] = money(b["revenue"]); b["paid"] = money(b["paid"])
     return {"items": ordered, "total": len(ordered)}
 
 
@@ -2959,7 +2953,7 @@ async def top_items(
             a["bill_count"] += 1
     items = sorted(agg.values(), key=lambda x: x["revenue"], reverse=True)[:limit]
     for it in items:
-        it["revenue"] = round(it["revenue"], 2)
+        it["revenue"] = money(it["revenue"])
     return {"items": items, "total": len(items)}
 
 
@@ -2973,7 +2967,7 @@ async def tag_summary(current_user: dict = Depends(require_capability("bill:read
             a["count"] += 1; a["total"] += gt
     items = sorted(agg.values(), key=lambda x: x["count"], reverse=True)
     for it in items:
-        it["total"] = round(it["total"], 2)
+        it["total"] = money(it["total"])
     return {"items": items, "total": len(items)}
 
 
@@ -2988,7 +2982,7 @@ async def avg_value(
         d = _dec(doc); created = _as_dt(d.get("created_at"))
         if created is not None and created >= start:
             count += 1; total += d.get("grand_total", 0) or 0
-    return {"days": days, "bill_count": count, "total": round(total, 2), "avg_value": round(total / count, 2) if count else 0.0}
+    return {"days": days, "bill_count": count, "total": money(total), "avg_value": money(total / count) if count else 0.0}
 
 
 @router.get("/stats/date-range")
@@ -3004,7 +2998,7 @@ async def date_range_stats(
         d = _dec(doc); created = _as_dt(d.get("created_at"))
         if created is not None and start <= created < end:
             count += 1; revenue += d.get("grand_total", 0) or 0; paid += d.get("paid_amount", 0) or 0
-    return {"start_date": start_date, "end_date": end_date, "total_bills": count, "total_revenue": round(revenue, 2), "total_paid": round(paid, 2), "outstanding": round(revenue - paid, 2)}
+    return {"start_date": start_date, "end_date": end_date, "total_bills": count, "total_revenue": money(revenue), "total_paid": money(paid), "outstanding": money_sub(revenue, paid)}
 
 
 @router.get("/reports/tax")
@@ -3023,7 +3017,7 @@ async def tax_report(
         if end is not None and (created is None or created >= end):
             continue
         taxes += d.get("taxes", 0) or 0; revenue += d.get("grand_total", 0) or 0; count += 1
-    return {"start_date": start_date, "end_date": end_date, "bill_count": count, "total_tax": round(taxes, 2), "total_revenue": round(revenue, 2)}
+    return {"start_date": start_date, "end_date": end_date, "bill_count": count, "total_tax": money(taxes), "total_revenue": money(revenue)}
 
 
 @router.get("/count")
@@ -3080,7 +3074,7 @@ async def update_discount(bill_id: str, body: dict = Body(...), current_user: di
         if dec.get("locked"):
             raise HTTPException(status_code=400, detail="Cannot modify a locked bill")
         totals = _calc_totals(dec.get("items", []), new_discount, dec.get("transport_fee", 0), dec.get("taxes", 0))
-        return {"discounts": new_discount, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": round(totals["grand_total"] - dec.get("paid_amount", 0), 2), "updated_at": now}, None
+        return {"discounts": new_discount, "total_quantity": totals["total_quantity"], "total_amount": totals["total_amount"], "grand_total": totals["grand_total"], "outstanding_amount": money_sub(totals["grand_total"], dec.get("paid_amount", 0)), "updated_at": now}, None
     await _cas_update_shop_bill(raw, _build)
     v = await bump_version("shop_bill", raw["_id"]); await enqueue_sync("shop_bill", raw["_id"], v)
     await log_audit(current_user.get("auth_id", "system"), "BILL_DISCOUNT", "shop_bill", bill_id, {"discount": new_discount})

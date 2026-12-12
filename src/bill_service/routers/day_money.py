@@ -9,6 +9,7 @@ projection is safe here.
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..app_time import day_bounds, parse_day
+from ..money import money
 from ..auth_helper import require_capability
 from ..tenancy import resolve_laundry_id, scoped_query
 from ..database.main_db import bills_collection, payments_collection
@@ -71,10 +72,10 @@ async def day_money(
     return {
         "date": date,
         "bills_created": bills_created,
-        "billed_amount": round(billed_amount, 2),
-        "billed_paid_amount": round(billed_paid, 2),
+        "billed_amount": money(billed_amount),
+        "billed_paid_amount": money(billed_paid),
         "payments_count": payments_count,
-        "collected_amount": round(collected_amount, 2),
+        "collected_amount": money(collected_amount),
         "open_bills_count": open_bills_count,
-        "outstanding_amount": round(outstanding_amount, 2),
+        "outstanding_amount": money(outstanding_amount),
     }

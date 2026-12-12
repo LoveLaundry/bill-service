@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from pydantic import BaseModel, Field
 
 from ..auth_helper import get_current_client
+from ..money import money
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import gatepasses_collection, payments_collection, shop_bills_collection
 from ..services import idempotency
@@ -272,9 +273,9 @@ async def get_shop_bill(bill_id: str, session: dict = Depends(resolve_shop_scope
         "id": str(doc.get("_id")),
         "bill_number": clean.get("bill_number"),
         "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
-        "grand_total": round(total, 2),
-        "paid_amount": round(paid, 2),
-        "balance": round(total - paid, 2),
+        "grand_total": money(total),
+        "paid_amount": money(paid),
+        "balance": money(total - paid),
         "payment_status": clean.get("payment_status"),
         "status": clean.get("status"),
         "items": clean.get("items") or [],

@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ..crypto_helper import decrypt_dict, encrypt_dict
+from ..money import bill_totals, money, mul2, sub as money_sub
 from ..tenancy import laundry_match
 from ..database.main_db import audit_collection, bills_collection, deliveries_collection
 from ..repositories.main_repository import bump_version, enqueue_sync
@@ -90,17 +91,20 @@ async def _write_audit(
 
 
 def _recompute_totals(dec: dict, new_items: list[dict]) -> tuple[float, float, float]:
-    """Mirror the manual bill-edit recalc (bills.py edit_bill / create_bill)."""
-    total_amount = round(sum(i["line_total"] for i in new_items), 2)
-    discounts = dec.get("discounts", 0) or 0
-    transport = dec.get("transport_fee", 0) or 0
-    taxes = dec.get("taxes", 0) or 0
-    additional = dec.get("additional_charges", 0) or 0
-    grand_total = round(total_amount - discounts + transport + taxes + additional, 2)
-    if grand_total < 0:
-        grand_total = 0.0
-    total_quantity = float(sum(i["quantity"] for i in new_items))
-    return grand_total, total_quantity, total_amount
+    """Mirror the manual bill-edit recalc — delegates to the shared
+    bill_totals function (Decimal, 2 dp) used by create/update/shop bills."""
+    totals = bill_totals(
+        new_items,
+        discounts=dec.get("discounts", 0) or 0,
+        transport_fee=dec.get("transport_fee", 0) or 0,
+        taxes=dec.get("taxes", 0) or 0,
+        additional_charges=dec.get("additional_charges", 0) or 0,
+    )
+    return (
+        totals["grand_total"],
+        float(totals["total_quantity"]),
+        totals["total_amount"],
+    )
 
 
 def _append_note(dec: dict, line: str) -> str:
@@ -216,7 +220,7 @@ async def sync_bills_to_gate_pass(
                 "category": old.get("category", rec.get("category") if rec else None),
                 "unit_price": old.get("unit_price", 0) or 0,
                 "quantity": new_qty,
-                "line_total": round((old.get("unit_price", 0) or 0) * new_qty, 2),
+                "line_total": mul2(old.get("unit_price", 0) or 0, new_qty),
                 "piece_count": min(int(old.get("piece_count", 0) or 0), rec.get("piece_count", 0) if rec else 0),
                 "unit": old.get("unit") or (rec.get("unit") if rec else None),
             })
@@ -262,10 +266,10 @@ async def sync_bills_to_gate_pass(
 
         grand_total, total_quantity, total_amount = _recompute_totals(dec, new_items)
         paid = dec.get("paid_amount", 0) or 0
-        overpaid_after = round(grand_total - paid, 2)
+        overpaid_after = money_sub(grand_total, paid)
         outstanding = max(0.0, overpaid_after)
         if overpaid_after < 0:
-            overpaid_after_note = f"\n[auto] Overpaid by LKR {round(-overpaid_after, 2)} after correction."
+            overpaid_after_note = f"\n[auto] Overpaid by LKR {money(-overpaid_after)} after correction."
         else:
             overpaid_after_note = ""
 
@@ -300,7 +304,7 @@ async def sync_bills_to_gate_pass(
                 "grand_total_after": grand_total,
                 "outstanding_after": outstanding,
                 "underbilled_items": missing_on_bill or None,
-                "overpaid_after_correction": round(-overpaid_after, 2) if overpaid_after < 0 else None,
+                "overpaid_after_correction": money(-overpaid_after) if overpaid_after < 0 else None,
             },
         )
         outcomes.append({"bill_id": bill_id_str, "payment_status": status, "action": "adjusted"})

@@ -27,6 +27,7 @@ from fastapi import APIRouter, HTTPException, Query, Security
 from bson import ObjectId
 
 from ..app_time import month_bounds, today as business_today
+from ..money import money
 from ..auth_helper import get_current_client
 from ..crypto_helper import decrypt_dict, get_search_token
 from ..database.main_db import (
@@ -166,7 +167,7 @@ async def _client_query(scope: Dict[str, str]) -> dict:
 
 def _money(value: Any) -> float:
     try:
-        return round(float(value or 0), 2)
+        return money(float(value or 0))
     except (TypeError, ValueError):
         return 0.0
 
@@ -465,8 +466,8 @@ async def shop_summary(scope: Dict[str, str] = Security(resolve_shop_scope)) -> 
         "shop": scope["client_name"],
         "laundry_id": scope["laundry_id"],
         "open_bills": bills_open,
-        "outstanding_amount": round(outstanding, 2),
-        "invoiced_this_month": round(invoiced_month, 2),
+        "outstanding_amount": money(outstanding),
+        "invoiced_this_month": money(invoiced_month),
         "currency": "LKR",
         "scanned": scanned,
     }
