@@ -28,11 +28,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
 
 from ..app_time import month_bounds
-from ..auth_helper import get_current_user, require_capability
+from ..auth_helper import require_capability
 from ..tenancy import owned_filter, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import (
-    audit_collection,
     deliveries_collection,
     gatepasses_collection,
     monthly_entries_collection,

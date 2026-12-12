@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, Query
 from ..auth_helper import require_capability
 from ..tenancy import resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict
-from ..database.main_db import bills_collection, deliveries_collection, gatepasses_collection
+from ..database.main_db import bills_collection, gatepasses_collection
 from ..services import balance_engine as be
 from ..services import operations_context as ctx
 

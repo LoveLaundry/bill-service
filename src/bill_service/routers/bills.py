@@ -1,11 +1,11 @@
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
-from ..auth_helper import get_current_user, require_capability
+from ..auth_helper import require_capability
 from ..tenancy import (
     LOVE_LAUNDRY_ID,
     assert_same_laundry,
@@ -15,7 +15,6 @@ from ..tenancy import (
 )
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import (
-    audit_collection,
     bills_collection,
     deliveries_collection,
     gatepasses_collection,

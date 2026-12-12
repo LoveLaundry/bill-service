@@ -26,7 +26,6 @@ from ..auth_helper import require_capability
 from ..tenancy import LOVE_LAUNDRY_ID, assert_same_laundry, owned_filter, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import (
-    audit_collection,
     deliveries_collection,
     gatepasses_collection,
     returns_collection,

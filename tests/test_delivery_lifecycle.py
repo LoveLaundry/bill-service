@@ -392,7 +392,7 @@ async def test_scenario_g_client_name_spelling_is_normalised(mocked_db):
 
 # ── Scenario H: a return makes the quantity deliverable again ─────────────────
 async def test_scenario_h_return_reopens_the_balance(mocked_db):
-    from bill_service.routers import returns as returns_router
+    pass
 
     gp_id = await seed_gate_pass(mocked_db, items=[_gp_item("Pillow", 10)])
     await _create(_payload(gp_id, [("Pillow", 10, None)]))

@@ -4,7 +4,7 @@ These pin the behaviour that matters operationally: a shift that runs from
 20:00 to 04:00 crosses midnight UTC but not midnight in Colombo, and every
 report has to agree about which day a timestamp belongs to.
 """
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
 from bill_service.app_time import (
     LKT,
@@ -19,7 +19,6 @@ from bill_service.app_time import (
     lkt_date_str,
     lkt_month_key,
     month_bounds,
-    month_start,
     month_start_shift,
     naive_stamp,
     parse_day,

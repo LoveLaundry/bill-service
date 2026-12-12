@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from bill_service.rfid.domain import LinenAlias, ScanMethod
+from bill_service.rfid.domain import LinenAlias, ScanMethod, ScanSession
 from bill_service.rfid.ids import new_ulid
 from bill_service.rfid.memory_repository import MemoryLinenAliasRepository, MemoryScanEventRepository, MemoryScanSessionRepository
 from bill_service.rfid.ports import RfidRead
@@ -121,14 +121,6 @@ async def test_optimistic_version_rejects_stale_update():
 
 
 def test_reconcile_pure():
-    s = ScanSession(
-        id="x", laundry_id=TID, organization_id=TID, organization_type="laundry", user_id="u",
-        session_id="x", operation_type="audit", scan_mode="handheld",
-        expected_count=3, expected_linen_ids=["1", "2", "3"], detected_linen_ids=["1", "4"],
-        total_unique_epc_count=2, duplicate_read_count=2, unknown_epcs=["ABCD"],
-    ) if False else None
-    # avoid ScanSession verbose construction in pure test; use actual minimal
-    from bill_service.rfid.domain import ScanSession
     s = ScanSession(
         id="x", laundry_id=TID, organization_id=TID, organization_type="laundry", user_id="u",
         session_id="x", operation_type="audit", scan_mode="handheld",

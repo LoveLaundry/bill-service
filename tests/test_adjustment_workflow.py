@@ -317,7 +317,7 @@ async def test_legacy_adjust_on_delivered_pass_creates_request_not_inline_edit(m
     gp_id = await seed_gp(mocked_db, items=[_gp_item(spec="Large", received=30)], status="DELIVERED")
     await seed_delivery(mocked_db, gp_id=gp_id, item_spec="Large", qty=30)
 
-    resp = await gatepasses.adjust_gate_pass(
+    await gatepasses.adjust_gate_pass(
         gp_id,
         GatePassAdjustment(item_name="Pillow", specification="Large", corrected_qty=22, reason="post-delivery fix"),
         current_user=auth_user("Alice"),

@@ -1,16 +1,15 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import Dict, List, Optional
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from bson import ObjectId
 from bson.errors import InvalidId
 
-from ..auth_helper import get_current_user, require_capability
+from ..auth_helper import require_capability
 from ..tenancy import assert_same_laundry, owned_filter, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import (
-    audit_collection,
     deliveries_collection,
     gatepasses_collection,
     returns_collection,
@@ -22,7 +21,6 @@ from ..services.gate_pass_records import create_gate_pass_record
 from ..services.hotel_code import format_bill_number, prefix_bill_number
 from ..services.manual_references import reserve_references
 from ..services.monthly_sync import sync_gate_pass_to_monthly, update_monthly_day_references
-from ..error_responses import NotFoundError, ValidationError, ConflictError, ForbiddenError
 from ..services.bill_sync import sync_bills_to_gate_pass
 from ..services.transaction_events import (
     build_item_delta,

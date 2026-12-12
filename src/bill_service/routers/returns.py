@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..auth_helper import require_capability
 from ..services import idempotency
-from ..tenancy import LOVE_LAUNDRY_ID, assert_same_laundry, laundry_match, resolve_laundry_id, scoped_query
+from ..tenancy import assert_same_laundry, laundry_match, resolve_laundry_id, scoped_query
 from ..database.main_db import returns_collection, gatepasses_collection, deliveries_collection
 from ..models import ReturnCreate, ReturnUpdate, RETURN_STATUSES
 from ..router_utils import parse_object_id, log_audit

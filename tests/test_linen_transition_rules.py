@@ -7,11 +7,10 @@ per-tenant matrix is read from Company Settings in the shared MAIN database.
 import pytest
 from fastapi import HTTPException
 
-from bill_service.database import main_db
 from bill_service.models import LinenCreate, LinenScanAction
 from bill_service.routers import linens
 from bill_service.services import linen_transition_policy
-from conftest import LAUNDRY_A, platform_user, tenant_user
+from conftest import LAUNDRY_A, platform_user
 
 
 def ua():

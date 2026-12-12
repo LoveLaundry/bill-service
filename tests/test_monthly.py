@@ -299,7 +299,7 @@ async def test_activation_attribution_is_per_gate_pass(mocked_db):
         "status": "DELIVERED",
         "created_at": datetime.now(timezone.utc),
     }
-    res = await mocked_db["deliveries_collection"].insert_one(
+    await mocked_db["deliveries_collection"].insert_one(
         encrypt_dict(real, ["client_name", "items", "notes"])
     )
 

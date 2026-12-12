@@ -5,11 +5,10 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from ..auth_helper import get_current_user, require_capability
+from ..auth_helper import require_capability
 from ..tenancy import assert_same_laundry, owned_filter, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import (
-    audit_collection,
     dispatch_jobs_collection,
 )
 from ..repositories.main_repository import bump_version, enqueue_delete, enqueue_sync

@@ -11,7 +11,7 @@ State machine:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any
 
 from ..database.main_db import sync_status_collection
 from ..repositories.main_repository import get_sync_status, record_sync_status

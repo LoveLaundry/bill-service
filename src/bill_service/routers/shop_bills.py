@@ -5,15 +5,12 @@ import random
 import re
 from uuid import uuid4
 from datetime import datetime, timezone, timedelta
-from typing import List, Optional
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from bson import ObjectId
-from bson.errors import InvalidId
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
 
 from ..app_time import day_bounds, day_start, lkt, MONGO_TIME_ZONE, month_bounds, month_start, parse_day, this_month_number, this_year, today, week_start, year_bounds
 from ..auth_helper import require_capability
@@ -893,7 +890,6 @@ async def change_status(
         raise HTTPException(status_code=400, detail=f"Invalid status. Must be one of {SHOP_BILL_STATUSES}")
 
     raw = await _find_bill(bill_id, resolve_laundry_id(current_user))
-    doc = _dec(raw)
     now = datetime.now(timezone.utc)
 
     def _build(dec: dict):
@@ -1897,7 +1893,6 @@ async def bulk_delete(
     current_user: dict = Depends(require_capability("bill:write")),
 ):
     bill_ids = body.get("bill_ids", [])
-    now = datetime.now(timezone.utc)
     deleted = 0
     laundry_id = resolve_laundry_id(current_user)
 
@@ -2924,7 +2919,6 @@ async def monthly_trends(
     months: int = Query(12, ge=1, le=60),
     current_user: dict = Depends(require_capability("bill:read")),
 ):
-    now = datetime.now(timezone.utc)
     buckets: dict = {}
     async for doc in shop_bills_collection.find(scoped_query({}, resolve_laundry_id(current_user))):
         d = _dec(doc); created = _as_dt(d.get("created_at"))

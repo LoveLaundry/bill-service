@@ -12,13 +12,11 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from ..auth_helper import require_capability
-from ..tenancy import assert_same_laundry, laundry_match, owned_filter, resolve_laundry_id, scoped_query
+from ..tenancy import assert_same_laundry, laundry_match, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import (
     adjustments_collection,
-    deliveries_collection,
     gatepasses_collection,
-    returns_collection,
 )
 from ..models import GatePassAdjustmentRequest
 from ..router_utils import parse_object_id, log_audit

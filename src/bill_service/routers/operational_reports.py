@@ -1,6 +1,5 @@
 """Reports derived from confirmed monthly-operation receiving entries."""
 import logging
-import calendar
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Optional

@@ -12,7 +12,6 @@ The last test pins the response shape the TypeScript types in
 ``quotations-ui/src/types/monthly.ts`` are written against. Those types are
 hand-written, so this is the guard against the two repos drifting apart.
 """
-from datetime import datetime, timezone
 
 import pytest
 from fastapi import HTTPException

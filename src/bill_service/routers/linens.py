@@ -2,7 +2,6 @@
 Linen Tracking — CRUD, scanning, events, stats, tag generation.
 """
 import re
-import asyncio
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
@@ -22,8 +21,6 @@ from ..database.main_db import (
     linens_collection,
     linen_events_collection,
     linen_tag_sequences_collection,
-    audit_collection,
-    bills_collection,
 )
 from ..services.tag_identity import (
     is_valid_structured_id,
@@ -32,14 +29,12 @@ from ..services.tag_identity import (
     structured_linen_id,
 )
 from ..live_clock import bump_live_clock, read_live_clock
-from ..repositories.main_repository import bump_version, enqueue_delete, enqueue_sync
+from ..repositories.main_repository import bump_version, enqueue_delete
 from ..models import (
     LinenCreate,
     LinenBulkCreate,
     LinenUpdate,
     LinenScanAction,
-    LinenModel,
-    LinenEventModel,
     LinenListResponse,
     LinenEventListResponse,
     LinenStats,

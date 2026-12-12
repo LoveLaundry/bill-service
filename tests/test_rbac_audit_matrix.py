@@ -15,7 +15,6 @@ import jwt
 import pytest
 from fastapi import HTTPException
 
-from bill_service import auth_helper
 from bill_service.auth_helper import (
     ROLE_CAPABILITIES,
     create_access_token,

@@ -5,15 +5,15 @@ from typing import Dict, List, Optional
 import csv
 import io
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 
 logger = logging.getLogger(__name__)
 
 from ..app_time import UTC, add_months, day_bounds, lkt, month_start, today
 from ..money import money
-from ..auth_helper import get_current_user, require_capability
-from ..tenancy import LOVE_LAUNDRY_ID, owned_filter, resolve_laundry_id, scoped_query
+from ..auth_helper import require_capability
+from ..tenancy import LOVE_LAUNDRY_ID, resolve_laundry_id, scoped_query
 from ..crypto_helper import decrypt_dict, get_search_token
 from ..database.main_db import (
     audit_collection,
@@ -1384,7 +1384,6 @@ async def recent_activity(
 async def outstanding_aging(
     current_user: dict = Depends(require_capability("dashboard:read")),
 ):
-    from datetime import timedelta
     now = datetime.now(timezone.utc)
     buckets = {"current": 0.0, "30_day": 0.0, "60_day": 0.0, "90_day": 0.0, "over_90": 0.0}
     laundry_id = _tid(current_user)
@@ -1432,7 +1431,6 @@ async def outstanding_aging(
 async def yearly_trend(
     current_user: dict = Depends(require_capability("dashboard:read")),
 ):
-    from datetime import timedelta
     months = []
     # Step back whole months on the Sri Lankan calendar rather than by 30-day
     # chunks, so every bucket lines up with a real calendar month.
@@ -1480,7 +1478,6 @@ async def today_deliveries(
     current_user: dict = Depends(require_capability("dashboard:read")),
 ):
     """Today's delivery breakdown by client with pending items from ALL open gate passes."""
-    from datetime import timedelta as td
 
     laundry_id = resolve_laundry_id(current_user)
     today_start, today_end = day_bounds(today())

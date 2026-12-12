@@ -28,7 +28,7 @@ from typing import Optional
 from ..crypto_helper import decrypt_dict, encrypt_dict
 from ..money import bill_totals, money, mul2, sub as money_sub
 from ..tenancy import laundry_match
-from ..database.main_db import audit_collection, bills_collection, deliveries_collection
+from ..database.main_db import bills_collection, deliveries_collection
 from ..repositories.main_repository import bump_version, enqueue_sync
 from ..services.transaction_events import (
     build_item_delta,

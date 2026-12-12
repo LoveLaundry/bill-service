@@ -15,7 +15,6 @@ import pytest
 from bson import ObjectId
 from fastapi import HTTPException
 
-from bill_service.crypto_helper import decrypt_dict
 from bill_service.models import ShopBillPayment
 from bill_service.routers import shop_bills
 from conftest import LAUNDRY_A, tenant_user

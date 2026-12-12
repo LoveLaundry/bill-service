@@ -67,7 +67,7 @@ async def _seed_gp(mocked_db, number, laundry_id, client="Hotel X", status="RECE
 
 
 async def test_billing_report_is_tenant_scoped(mocked_db):
-    from bill_service.routers import bills as bills_router
+    pass
 
     from bill_service.routers.bills import SENSITIVE_FIELDS as BILL_SENSITIVE
 

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from bill_service.crypto_helper import encrypt_dict, get_search_token
+from bill_service.crypto_helper import encrypt_dict
 from bill_service.database import main_db
 from bill_service.routers import client_shop_orders, gatepasses
 from bill_service.routers.client_shop_orders import (

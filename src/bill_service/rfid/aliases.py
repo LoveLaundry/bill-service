@@ -1,7 +1,7 @@
 """QR + RFID alias resolution: many identifiers, one canonical linen_id."""
 from __future__ import annotations
 
-from .domain import EPC, LinenAlias, ScanMethod, normalize_epc
+from .domain import LinenAlias, ScanMethod, normalize_epc
 
 NOT_FOUND = "Linen not found"
 
