@@ -23,12 +23,12 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Security
+from fastapi import APIRouter, HTTPException, Query, Request, Security
 from bson import ObjectId
 from pydantic import BaseModel, Field
 
 from ..app_time import day_end, day_start, month_bounds, parse_day, today as business_today
-from ..money import money
+from ..money import add as money_add, money, sub as money_sub
 from ..auth_helper import get_current_client
 from ..crypto_helper import decrypt_dict, get_search_token
 from ..database.main_db import (
@@ -39,8 +39,10 @@ from ..database.main_db import (
     payments_collection,
     shop_bills_collection,
 )
-from ..services import quotation_links
+from ..repositories.main_repository import bump_version, enqueue_sync
+from ..services import idempotency, quotation_links
 from ..tenancy import scoped_query
+from .shop_bill_common import _cas_update_shop_bill
 
 router = APIRouter(prefix="/client-portal", tags=["client-portal"])
 
@@ -731,21 +733,169 @@ async def shop_bill_detail(
         "payment_status": clean.get("payment_status"),
         "status": clean.get("status"),
         "notes": clean.get("notes"),
+        "payments": clean.get("payments") or [],
     }
 
+
+class ShopBillPaymentCreate(BaseModel):
+    """A payment the shop says it has made. The laundry still reconciles it —
+    this records the shop's side of the ledger, exactly like the staff
+    payment endpoint does, through the same CAS-guarded update."""
+
+    amount: float = Field(gt=0)
+    payment_method: str = Field(min_length=1, max_length=40)
+    payment_date: Optional[datetime] = None
+    reference: Optional[str] = Field(None, max_length=120)
+    notes: Optional[str] = Field(None, max_length=1000)
+
+
+@router.post("/shop/bills/{bill_id}/payments", status_code=201)
+async def record_shop_bill_payment(
+    bill_id: str,
+    payload: ShopBillPaymentCreate,
+    request: Request,
+    scope: Dict[str, str] = Security(resolve_shop_scope),
+) -> dict:
+    """Record a payment against this shop's own bill.
+
+    Ownership is verified with the same scoped lookup the detail endpoint
+    uses, then the write goes through ``_cas_update_shop_bill`` — the same
+    compare-and-set helper the staff payment endpoint uses — so a concurrent
+    staff payment cannot be lost.
+    """
+    oid = _object_id(bill_id)
+    raw = await shop_bills_collection.find_one(
+        {**(await _client_query(scope)), "_id": oid}
+    )
+    if not raw:
+        raise HTTPException(status_code=404, detail="Bill not found")
+
+    auth_id = scope["client_name"]
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, scope["laundry_id"], "client_shop_bill_payment",
+        shop_bills_collection,
+    )
+    if replay is not None:
+        clean = decrypt_dict(replay, BILL_SENSITIVE)
+        return {
+            "id": str(clean.get("_id")),
+            "paid_amount": _money(clean.get("paid_amount")),
+            "balance": _money(clean.get("outstanding_amount")),
+            "payment_status": clean.get("payment_status"),
+            "payments": clean.get("payments") or [],
+            "deduplicated": True,
+        }
+
+    now = datetime.now(timezone.utc)
+    paid_on = payload.payment_date or now
+    payment_entry = {
+        "amount": money(payload.amount),
+        "payment_method": payload.payment_method.strip().upper(),
+        "payment_date": paid_on.isoformat() if isinstance(paid_on, datetime) else str(paid_on),
+        "reference": payload.reference,
+        "notes": payload.notes,
+        "recorded_at": now.isoformat(),
+        "recorded_by": scope["client_name"],
+    }
+
+    def _build(dec: dict):
+        if dec.get("payment_status") in ("PAID", "CANCELLED", "REFUNDED"):
+            raise HTTPException(status_code=400, detail="Cannot record payment on this bill")
+        outstanding = dec.get("outstanding_amount", 0) or 0
+        if payload.amount > outstanding + 0.01:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Payment amount {payload.amount} exceeds outstanding {outstanding}",
+            )
+        new_paid = money_add(dec.get("paid_amount", 0), payload.amount)
+        new_outstanding = money_sub(dec.get("grand_total", 0), new_paid)
+        if new_outstanding < 0.01:
+            new_outstanding = 0.0
+            new_payment_status = "PAID"
+        elif new_paid > 0:
+            new_payment_status = "PARTIALLY_PAID"
+        else:
+            new_payment_status = dec.get("payment_status", "PENDING")
+        return {
+            "paid_amount": new_paid,
+            "outstanding_amount": new_outstanding,
+            "payment_status": new_payment_status,
+            "updated_at": now,
+        }, {"payments": payment_entry}
+
+    try:
+        fresh, committed = await _cas_update_shop_bill(raw, _build)
+    except Exception:
+        if owns_key:
+            await idempotency.clear(
+                request, auth_id, scope["laundry_id"], "client_shop_bill_payment"
+            )
+        raise
+    if not committed:
+        if owns_key:
+            await idempotency.clear(
+                request, auth_id, scope["laundry_id"], "client_shop_bill_payment"
+            )
+        raise HTTPException(status_code=409, detail="Bill was updated concurrently. Please retry.")
+
+    if owns_key:
+        await idempotency.record_created(
+            request, auth_id, "client_shop_bill_payment", str(raw["_id"]), scope["laundry_id"]
+        )
+
+    new_version = await bump_version("shop_bill", raw["_id"])
+    await enqueue_sync("shop_bill", raw["_id"], new_version)
+
+    clean = decrypt_dict(fresh, BILL_SENSITIVE)
+    return {
+        "id": str(clean.get("_id")),
+        "paid_amount": _money(clean.get("paid_amount")),
+        "balance": _money(clean.get("outstanding_amount")),
+        "payment_status": clean.get("payment_status"),
+        "payments": clean.get("payments") or [],
+    }
+
+
 # ── Client notifications ─────────────────────────────────────────────────────
-# Derived, read-only feed: outstanding invoices, gate passes ready for
-# delivery and deliveries in transit. Everything is scoped by the same
-# _client_query used by the list endpoints, so a hotel only ever sees its own.
+# Derived, read-only feed scoped by the same _client_query used by the list
+# endpoints, so an account only ever sees its own notices.
+
+
+SHOP_OUTSTANDING = ("PENDING", "ISSUED", "PARTIALLY_PAID")
 
 
 @router.get("/notifications")
 async def portal_notifications(
     limit: int = Query(50, ge=1, le=200),
-    scope: Dict[str, str] = Security(resolve_hotel_scope),
+    scope: Dict[str, str] = Security(resolve_client_scope),
 ) -> dict:
+    """Derived, read-only notice feed for whichever portal side is signed in.
+
+    Hotels see outstanding invoices, collections ready for delivery and
+    deliveries in transit; shops see their unpaid bills. Everything is
+    scoped by the same ``_client_query`` as the list endpoints.
+    """
     query = await _client_query(scope)
     notices: List[dict] = []
+
+    if scope.get("client_type") == "SHOP":
+        shop_cursor = shop_bills_collection.find(
+            _and(query, {"payment_status": {"$in": list(SHOP_OUTSTANDING)}}),
+            {"bill_number": 1, "grand_total": 1, "paid_amount": 1,
+             "outstanding_amount": 1, "payment_status": 1, "created_at": 1},
+        ).sort("created_at", -1).limit(limit)
+        async for doc in shop_cursor:
+            balance = _money(doc.get("outstanding_amount"))
+            notices.append({
+                "type": "bill_outstanding",
+                "ref_id": str(doc.get("_id") or ""),
+                "title": f"Bill {doc.get('bill_number') or ''} has a balance".strip(),
+                "detail": f"{balance:,.2f} LKR outstanding",
+                "amount": balance,
+                "created_at": _stamp(doc.get("created_at")),
+            })
+        notices.sort(key=lambda n: str(n.get("created_at") or ""), reverse=True)
+        return {"total": len(notices), "items": notices[:limit]}
 
     bill_cursor = bills_collection.find(
         _and(query, {"payment_status": {"$in": list(OUTSTANDING_STATUSES)}}),

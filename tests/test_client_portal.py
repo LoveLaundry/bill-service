@@ -664,3 +664,150 @@ def test_identity_url_falls_back_to_request_base(monkeypatch):
     assert linen_identity._identity_url(_Req(), "LL-0001") == (
         "https://api.lovelaundry.lk/api/i/LL-0001"
     )
+
+
+# ── shop bill payments ───────────────────────────────────────────────────────
+
+SHOP_A = "Raman Stores"
+SHOP_B = "Perera Traders"
+
+
+def shop_session(shop=SHOP_A, laundry=LAUNDRY):
+    return {
+        "auth_id": "raman",
+        "user_name": shop,
+        "role": "SHOP_ADMIN",
+        "platform_admin": False,
+        "token_kind": "client",
+        "client_scope": {
+            "laundry_id": laundry,
+            "client_name": shop,
+            "client_type": "SHOP",
+        },
+    }
+
+
+async def seed_shop_bill(
+    mocked_db,
+    *,
+    shop,
+    laundry=LAUNDRY,
+    total=1000.0,
+    paid=0.0,
+    status="PENDING",
+    payments=None,
+):
+    outstanding = round(total - paid, 2)
+    doc = {
+        "laundry_id": laundry,
+        "bill_number": f"SB-{shop[:3]}-{total}",
+        "client_name": shop,
+        "created_at": _now(),
+        "grand_total": total,
+        "paid_amount": paid,
+        "outstanding_amount": outstanding,
+        "payment_status": (
+            "PAID" if paid >= total else ("PARTIALLY_PAID" if paid else status)
+        ),
+        "status": "ISSUED",
+        "items": [{"item_name": "Bed sheet", "quantity": 10, "amount": total}],
+        "total_quantity": 10,
+        "payments": payments or [],
+        "notes": "",
+    }
+    result = await main_db.shop_bills_collection.insert_one(encrypt_dict(doc, BILL_SENSITIVE))
+    return result.inserted_id
+
+
+def _pay(amount):
+    return client_portal.ShopBillPaymentCreate(
+        amount=amount, payment_method="BANK_TRANSFER", payment_date=None,
+        reference="UTR-1", notes=None,
+    )
+
+
+async def test_shop_bill_detail_includes_payment_history(mocked_db):
+    bill_id = await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=500, paid=200,
+        payments=[{"amount": 200, "payment_method": "CASH", "payment_date": "2026-01-01", "recorded_at": "2026-01-01"}],
+    )
+    detail = await client_portal.shop_bill_detail(
+        bill_id=str(bill_id), scope=resolve_client_scope(shop_session())
+    )
+    assert detail["balance"] == 300.0
+    assert len(detail["payments"]) == 1
+    assert detail["payments"][0]["amount"] == 200
+
+
+async def test_shop_can_record_payment_on_own_bill(mocked_db):
+    bill_id = await seed_shop_bill(mocked_db, shop=SHOP_A, total=1000)
+    scope = resolve_client_scope(shop_session())
+
+    result = await client_portal.record_shop_bill_payment(
+        bill_id=str(bill_id), payload=_pay(400), request=None, scope=scope
+    )
+
+    assert result["paid_amount"] == 400.0
+    assert result["balance"] == 600.0
+    assert result["payment_status"] == "PARTIALLY_PAID"
+    assert len(result["payments"]) == 1
+    assert result["payments"][0]["recorded_by"] == SHOP_A
+
+    # A second payment that settles the bill flips it to PAID.
+    settled = await client_portal.record_shop_bill_payment(
+        bill_id=str(bill_id), payload=_pay(600), request=None, scope=scope
+    )
+    assert settled["payment_status"] == "PAID"
+    assert settled["balance"] == 0.0
+
+
+async def test_shop_payment_over_outstanding_is_rejected(mocked_db):
+    bill_id = await seed_shop_bill(mocked_db, shop=SHOP_A, total=100)
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.record_shop_bill_payment(
+            bill_id=str(bill_id), payload=_pay(150),
+            request=None, scope=resolve_client_scope(shop_session()),
+        )
+    assert excinfo.value.status_code == 400
+
+
+async def test_shop_payment_on_settled_bill_is_rejected(mocked_db):
+    bill_id = await seed_shop_bill(mocked_db, shop=SHOP_A, total=100, paid=100, status="PAID")
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.record_shop_bill_payment(
+            bill_id=str(bill_id), payload=_pay(10),
+            request=None, scope=resolve_client_scope(shop_session()),
+        )
+    assert excinfo.value.status_code == 400
+
+
+async def test_shop_cannot_pay_another_shops_bill(mocked_db):
+    foreign_id = await seed_shop_bill(mocked_db, shop=SHOP_B, total=500)
+    with pytest.raises(HTTPException) as excinfo:
+        await client_portal.record_shop_bill_payment(
+            bill_id=str(foreign_id), payload=_pay(100),
+            request=None, scope=resolve_client_scope(shop_session(SHOP_A)),
+        )
+    assert excinfo.value.status_code == 404
+
+
+async def test_hotel_token_cannot_record_shop_payments(mocked_db):
+    # The dependency refuses a hotel token before the handler runs.
+    with pytest.raises(HTTPException) as excinfo:
+        client_portal.resolve_shop_scope(client_session())
+    assert excinfo.value.status_code == 403
+
+
+async def test_shop_notifications_show_outstanding_bills(mocked_db):
+    await seed_shop_bill(mocked_db, shop=SHOP_A, total=800, status="ISSUED")
+    await seed_shop_bill(mocked_db, shop=SHOP_A, total=100, paid=100, status="PAID")
+    await seed_shop_bill(mocked_db, shop=SHOP_B, total=700, status="ISSUED")
+
+    result = await client_portal.portal_notifications(
+        limit=50, scope=resolve_client_scope(shop_session())
+    )
+
+    assert result["total"] == 1
+    notice = result["items"][0]
+    assert notice["type"] == "bill_outstanding"
+    assert notice["amount"] == 800.0
