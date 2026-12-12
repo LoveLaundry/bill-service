@@ -27,6 +27,8 @@ from ..router_utils import log_audit
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
+__all__ = ["audit_collection"]
+
 MONTHLY_SENSITIVE_FIELDS = ["client_name", "notes"]
 QUOTATION_SENSITIVE_FIELDS = ["client_name", "quotation_title", "line_items"]
 CATEGORY_UNCLASSIFIED = "Other / Unclassified Items"

@@ -1,29 +1,24 @@
-from fastapi import HTTPException
+"""Backward-compatible shim — implementation lives in ``ll_common``.
 
+Canonical source: ``system-manegment/ll_common`` (synced by
+``scripts/sync_ll_common.sh``). This module forwards attribute access to
+the vendored implementation so existing imports keep working.
+"""
+from .ll_common import error_responses as _impl
 
-class NotFoundError(HTTPException):
-    def __init__(self, resource: str, identifier: str = ""):
-        detail = f"{resource} not found"
-        if identifier:
-            detail += f": {identifier}"
-        super().__init__(status_code=404, detail=detail)
+__all__ = [
+    "BadRequestError",
+    "ConflictError",
+    "ForbiddenError",
+    "NotFoundError",
+    "ValidationError",
+]
 
+BadRequestError = _impl.BadRequestError
+ConflictError = _impl.ConflictError
+ForbiddenError = _impl.ForbiddenError
+NotFoundError = _impl.NotFoundError
+ValidationError = _impl.ValidationError
 
-class ValidationError(HTTPException):
-    def __init__(self, message: str):
-        super().__init__(status_code=422, detail=message)
-
-
-class ConflictError(HTTPException):
-    def __init__(self, message: str):
-        super().__init__(status_code=409, detail=message)
-
-
-class ForbiddenError(HTTPException):
-    def __init__(self, message: str = "Insufficient permissions"):
-        super().__init__(status_code=403, detail=message)
-
-
-class BadRequestError(HTTPException):
-    def __init__(self, message: str):
-        super().__init__(status_code=400, detail=message)
+def __getattr__(name: str):
+    return getattr(_impl, name)
