@@ -147,12 +147,36 @@ async def shutdown_event():
     await close_all()
 
 
+@app.get("/live")
+async def live():
+    """Cheap liveness probe — no I/O, safe for frequent uptime checks."""
+    return {"status": "ok"}
+
+
 @app.get("/health")
 async def health():
-    return {
-        "status": "ok",
+    """Readiness probe — verifies MAIN database reachability and reports the
+    replication queue depth. Returns 503 when the database is unreachable."""
+    from .database.connection_manager import ROLE_MAIN, ping as db_ping
+
+    db_ok = await db_ping(ROLE_MAIN)
+    sync_pending = None
+    if db_ok:
+        try:
+            sync_pending = await synchronization_service.queue_depth()
+        except Exception:
+            logger.exception("Failed to read sync queue depth for /health")
+    rate_limiting = any(
+        getattr(m.cls, "__name__", "") == "RateLimitMiddleware"
+        for m in app.user_middleware
+    )
+    payload = {
+        "status": "ok" if db_ok else "degraded",
+        "database": "main" if db_ok else "unreachable",
+        "sync_queue_pending": sync_pending,
         "security": {
             "headers": True,
-            "rate_limiting": True,
+            "rate_limiting": rate_limiting,
         },
     }
+    return JSONResponse(status_code=200 if db_ok else 503, content=payload)

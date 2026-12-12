@@ -251,6 +251,13 @@ async def attempt_job(job: dict) -> None:
             pass
 
 
+async def queue_depth() -> int:
+    """Number of sync jobs still awaiting (or being) replicated."""
+    return await sync_queue_collection.count_documents(
+        {"status": {"$in": ["PENDING", "SYNCING"]}}
+    )
+
+
 async def drain_due_jobs(limit: int = 50) -> int:
     """Process due queue rows once per drain. Returns the number of attempts."""
     processed = 0
