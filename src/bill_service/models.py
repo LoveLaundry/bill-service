@@ -1,7 +1,7 @@
 from pydantic import AliasChoices
 from datetime import datetime, timezone
 from typing import Annotated, Dict, List, Optional
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 PyObjectId = Annotated[str, BeforeValidator(str)]
 
@@ -357,10 +357,18 @@ class BillCreate(BaseModel):
     gate_pass_id: Optional[str] = None
     instant: bool = False
     notes: Optional[str] = None
-    discounts: Optional[float] = 0.0
-    transport_fee: Optional[float] = 0.0
-    taxes: Optional[float] = 0.0
-    additional_charges: Optional[float] = 0.0
+    discounts: Optional[float] = Field(default=0.0, ge=0)
+    transport_fee: Optional[float] = Field(default=0.0, ge=0)
+    taxes: Optional[float] = Field(default=0.0, ge=0)
+    additional_charges: Optional[float] = Field(default=0.0, ge=0)
+
+    @model_validator(mode="after")
+    def _discount_within_subtotal(self):
+        if self.discounts and self.items:
+            subtotal = sum(i.unit_price * i.quantity for i in self.items)
+            if self.discounts > subtotal + 1e-9:
+                raise ValueError("discounts cannot exceed the bill subtotal")
+        return self
 
 
 class BillModel(BaseModel):
@@ -692,7 +700,7 @@ class ReturnItem(BaseModel):
 
 class BillAdjustment(BaseModel):
     adjustment_type: str = "NONE"  # NONE, QUANTITY_REDUCE, AMOUNT_REDUCE, COMPENSATE
-    amount: float = 0.0
+    amount: float = Field(default=0.0, ge=0)
     notes: Optional[str] = None
 
 
@@ -741,9 +749,19 @@ class ShopBillItem(BaseModel):
     category: Optional[str] = None
     unit_price: float = Field(ge=0)
     quantity: int = Field(gt=0)
-    discount: float = 0.0
+    discount: float = Field(default=0.0, ge=0)
     discount_type: str = "FIXED"  # FIXED or PERCENT
     line_total: float = 0.0
+
+    @model_validator(mode="after")
+    def _discount_within_line(self):
+        line_raw = self.unit_price * self.quantity
+        if self.discount_type == "PERCENT":
+            if self.discount > 100:
+                raise ValueError("percentage discount cannot exceed 100")
+        elif self.discount > line_raw + 1e-9:
+            raise ValueError("discount cannot exceed the line subtotal")
+        return self
 
 
 class ShopBillCreate(BaseModel):
@@ -753,14 +771,22 @@ class ShopBillCreate(BaseModel):
     items: List[ShopBillItem] = Field(min_length=1)
     notes: Optional[str] = None
     delivery_date: Optional[datetime] = None
-    discounts: Optional[float] = 0.0
-    transport_fee: Optional[float] = 0.0
-    taxes: Optional[float] = 0.0
+    discounts: Optional[float] = Field(default=0.0, ge=0)
+    transport_fee: Optional[float] = Field(default=0.0, ge=0)
+    taxes: Optional[float] = Field(default=0.0, ge=0)
     tags: Optional[List[str]] = []
     is_recurring: Optional[bool] = False
     recurring_interval: Optional[str] = None  # DAILY, WEEKLY, BIWEEKLY, MONTHLY
     recurring_end_date: Optional[datetime] = None
     locked: Optional[bool] = False
+
+    @model_validator(mode="after")
+    def _discount_within_subtotal(self):
+        if self.discounts:
+            subtotal = sum(i.unit_price * i.quantity for i in self.items)
+            if self.discounts > subtotal + 1e-9:
+                raise ValueError("discounts cannot exceed the bill subtotal")
+        return self
 
 
 class ShopBillUpdate(BaseModel):
@@ -769,9 +795,9 @@ class ShopBillUpdate(BaseModel):
     notes: Optional[str] = None
     delivery_date: Optional[datetime] = None
     items: Optional[List[ShopBillItem]] = None
-    discounts: Optional[float] = None
-    transport_fee: Optional[float] = None
-    taxes: Optional[float] = None
+    discounts: Optional[float] = Field(default=None, ge=0)
+    transport_fee: Optional[float] = Field(default=None, ge=0)
+    taxes: Optional[float] = Field(default=None, ge=0)
     tags: Optional[List[str]] = None
     locked: Optional[bool] = None
 
@@ -854,10 +880,18 @@ class BillTemplateCreate(BaseModel):
     name: str
     client_name: Optional[str] = None
     items: List[ShopBillItem] = Field(min_length=1)
-    discounts: float = 0.0
-    transport_fee: float = 0.0
-    taxes: float = 0.0
+    discounts: float = Field(default=0.0, ge=0)
+    transport_fee: float = Field(default=0.0, ge=0)
+    taxes: float = Field(default=0.0, ge=0)
     notes: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _discount_within_subtotal(self):
+        if self.discounts:
+            subtotal = sum(i.unit_price * i.quantity for i in self.items)
+            if self.discounts > subtotal + 1e-9:
+                raise ValueError("discounts cannot exceed the bill subtotal")
+        return self
 
 
 class BillTemplateModel(BaseModel):
@@ -888,7 +922,7 @@ class RewashItem(BaseModel):
     reason: Optional[str] = None
     source_gate_pass_id: Optional[str] = None
     source_delivery_id: Optional[str] = None
-    unit_price: Optional[float] = None  # snapshot when chargeable
+    unit_price: Optional[float] = Field(default=None, ge=0)  # snapshot when chargeable
 
 
 class RewashCreate(BaseModel):
@@ -987,15 +1021,15 @@ class MonthlyItemRow(BaseModel):
     item_name: str
     specification: str = ""
     category: Optional[str] = None
-    unit_price: float = 0.0
+    unit_price: float = Field(default=0.0, ge=0)
     has_price: bool = False
     unit: str = "pcs"
-    usage_qty: float = 0
+    usage_qty: float = Field(default=0, ge=0)
 
 
 class MonthlyUnitQuantities(BaseModel):
-    pcs: float = 0
-    kg: float = 0
+    pcs: float = Field(default=0, ge=0)
+    kg: float = Field(default=0, ge=0)
 
 
 class MonthlyOperationsTotals(BaseModel):
