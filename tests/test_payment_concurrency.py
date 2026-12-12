@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from bill_service.crypto_helper import decrypt_dict, encrypt_dict
 from bill_service.models import PaymentCreate
-from bill_service.routers import bills
+from bill_service.routers import bills, bills_payments
 from conftest import tenant_user
 
 BILL_SENSITIVE_FIELDS = ["client_name", "quotation_title", "notes", "items"]
@@ -142,7 +142,7 @@ async def test_overpayment_is_rejected_without_a_payment_record(mocked_db):
 
 async def test_failed_payment_insert_compensates_bill_reservation(mocked_db, monkeypatch):
     bill_id = await _seed_bill(mocked_db)
-    payments = bills.payments_collection
+    payments = bills_payments.payments_collection
 
     class FailingPaymentCollection:
         async def find_one(self, query):
@@ -151,7 +151,7 @@ async def test_failed_payment_insert_compensates_bill_reservation(mocked_db, mon
         async def insert_one(self, _doc):
             raise RuntimeError("simulated payment collection failure")
 
-    monkeypatch.setattr(bills, "payments_collection", FailingPaymentCollection())
+    monkeypatch.setattr(bills_payments, "payments_collection", FailingPaymentCollection())
 
     with pytest.raises(HTTPException) as exc:
         await _post_payment(bill_id, 30.0)

@@ -82,7 +82,9 @@ DEPENDENT_MODULES = [
     "bill_service.services.gate_pass_records",
     "bill_service.services.monthly_sync",
     "bill_service.services.local_sync_service",
-    "bill_service.routers.bills",
+    "bill_service.routers.bills_common",
+    "bill_service.routers.bills_payments",
+    "bill_service.routers.bills",  # facade re-exports; reload last
     "bill_service.routers.client_portal",
     "bill_service.routers.client_shop_orders",
     "bill_service.routers.gatepasses",
