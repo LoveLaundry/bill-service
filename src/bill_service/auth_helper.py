@@ -11,7 +11,7 @@ import os
 import urllib.request
 
 import jwt
-from fastapi import HTTPException, Security, status
+from fastapi import HTTPException, Request, Security, status
 
 from .ll_common import auth as _impl
 
@@ -19,6 +19,8 @@ JWT_SECRET = _impl.JWT_SECRET
 JWT_ALGORITHM = _impl.JWT_ALGORITHM
 security = _impl.security
 verify_token = _impl.verify_token
+token_from_request = _impl.token_from_request
+token_from_source = _impl.token_from_source
 
 # Deployments may give each service its own database, so client_accounts can be
 # absent here — and JWT secrets can drift between services. USER_SERVICE_URL
@@ -161,9 +163,18 @@ def create_access_token(data: dict, expires_in_hours: int = 24) -> str:
     return _impl.create_access_token(data, expires_in_hours)
 
 
-def get_current_user(credentials=Security(security)) -> dict:
-    """FastAPI dependency to validate JWT authorization header."""
-    token = credentials.credentials
+def get_current_user(request: Request) -> dict:
+    """FastAPI dependency to validate the session token.
+
+    Accepts an ``Authorization: Bearer`` header or the httpOnly session
+    cookie issued by user-service at login.
+    """
+    token = token_from_source(request)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
     payload = verify_token(token)
     # Client portal tokens are scoped to client endpoints only. They must never
     # be accepted on staff/resource endpoints.
@@ -175,9 +186,14 @@ def get_current_user(credentials=Security(security)) -> dict:
     return payload
 
 
-async def get_current_client(credentials=Security(security)) -> dict:
+async def get_current_client(request: Request) -> dict:
     """Resolve a live hotel/shop account without granting staff access."""
-    token = credentials.credentials
+    token = token_from_source(request)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
     remote_account = None
     try:
         payload = verify_token(token)
@@ -229,7 +245,7 @@ async def get_current_client(credentials=Security(security)) -> dict:
         # Separate-database deployments keep client_accounts in user-service's
         # store. Verify the session remotely before declaring it dead.
         account = await _remote_client_account(
-            credentials.credentials, auth_id, laundry_id
+            token, auth_id, laundry_id
         )
     if not account:
         raise HTTPException(

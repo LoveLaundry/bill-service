@@ -54,3 +54,58 @@ def verify_token(token: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication token",
         )
+
+
+# ── httpOnly session cookie ──────────────────────────────────────────────
+# Browser clients keep the JWT in an httpOnly cookie so script running on the
+# page (XSS) cannot read the credential. The Bearer path stays for non-browser
+# clients and older app versions; ``token_from_request`` prefers the header.
+SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "ll_session")
+SESSION_COOKIE_MAX_AGE = int(os.getenv("SESSION_COOKIE_MAX_AGE_SECONDS", "43200"))
+
+
+def token_from_request(request) -> str | None:
+    """Bearer header first, then the httpOnly session cookie."""
+    authorization = request.headers.get("authorization") or ""
+    if authorization[:7].lower() == "bearer ":
+        token = authorization[7:].strip()
+        if token:
+            return token
+    return request.cookies.get(SESSION_COOKIE_NAME) or None
+
+
+def token_from_source(source) -> str | None:
+    """Accept a Starlette ``Request`` or an
+    ``HTTPAuthorizationCredentials``-like object (tests and legacy callers
+    invoke the dependencies with the latter)."""
+    credentials = getattr(source, "credentials", None)
+    if isinstance(credentials, str) and credentials:
+        return credentials
+    return token_from_request(source)
+
+
+def _cookie_secure(request) -> bool:
+    explicit = os.getenv("SESSION_COOKIE_SECURE", "").strip().lower()
+    if explicit in {"1", "true", "yes"}:
+        return True
+    if explicit in {"0", "false", "no"}:
+        return False
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    return request.url.scheme == "https" or forwarded == "https"
+
+
+def apply_session_cookie(response, request, token: str, max_age: int | None = None) -> None:
+    """Store the session JWT in an httpOnly cookie on the response."""
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        max_age=SESSION_COOKIE_MAX_AGE if max_age is None else max_age,
+        path="/",
+        httponly=True,
+        secure=_cookie_secure(request),
+        samesite="lax",
+    )
+
+
+def clear_session_cookie(response) -> None:
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
