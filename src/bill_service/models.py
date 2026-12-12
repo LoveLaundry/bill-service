@@ -530,7 +530,7 @@ class LinenUpdate(BaseModel):
 
 
 class LinenScanAction(BaseModel):
-    action: str  # collect, receive, start_wash, complete_wash, press, ready, deliver, mark_missing, mark_damaged, retire
+    action: str  # collect, linen_out, confirm_receipt, restock, receive, start_wash, complete_wash, press, ready, deliver, mark_missing, mark_damaged, retire
     location: Optional[str] = None
     user: Optional[str] = None
     related_order: Optional[str] = None

@@ -19,9 +19,13 @@ from fastapi import Depends, HTTPException, status
 from .auth_helper import get_current_user
 
 # Only a hotel/shop client (or a platform support session) may record these.
-HOTEL_SCAN_ACTIONS = frozenset({"collect", "linen_out"})
+# `confirm_receipt` closes the return leg: the client scans the delivered tag
+# to move DELIVERED -> AT_CLIENT so the linen can be collected again.
+HOTEL_SCAN_ACTIONS = frozenset({"collect", "linen_out", "confirm_receipt"})
 
-# Laundry processing and the return to the client belong to the laundry side.
+# Laundry processing, the return to the client, and stock recovery belong to
+# the laundry side. `restock` is the only scan that produces IN_STOCK, which
+# the transition matrix allows from MISSING and DAMAGED.
 LAUNDRY_SCAN_ACTIONS = frozenset(
     {
         "receive",
@@ -30,6 +34,7 @@ LAUNDRY_SCAN_ACTIONS = frozenset(
         "press",
         "ready",
         "deliver",
+        "restock",
         "retire",
     }
 )

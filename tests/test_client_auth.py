@@ -257,3 +257,42 @@ async def test_hotel_cannot_scan_another_hotel_or_run_laundry_processing(mocked_
     assert laundry_action.status_code == 403
     own_linen = await main_db.linens_collection.find_one({"linen_id": own_code})
     assert own_linen["status"] == "IN_STOCK"
+
+
+async def test_hotel_portal_resolves_legacy_printed_tag_codes(mocked_db):
+    """Labels printed before checksummed tags still scan for the owning hotel."""
+    await seed_client(hotel_id="hotel-a")
+    await main_db.linens_collection.insert_one(
+        {
+            "laundry_id": "lovelaundry",
+            "hotel_id": "hotel-a",
+            "client_name": "Cinnamon Grand",
+            "client_name_search": get_search_token("Cinnamon Grand"),
+            "linen_id": "LL-0001",
+            "category": "BEDSHEET",
+            "item_type": "Single bedsheet",
+            "status": "IN_STOCK",
+            "condition": "GOOD",
+        }
+    )
+
+    lookup = await request("GET", "/client-portal/linens/LL-0001", client_token())
+    assert lookup.status_code == 200
+    assert lookup.json()["linen_id"] == "LL-0001"
+
+    scan = await request(
+        "POST",
+        "/client-portal/linens/LL-0001/scan",
+        client_token(),
+        {"action": "linen_out"},
+    )
+    assert scan.status_code == 200
+    assert scan.json()["status"] == "COLLECTED"
+
+
+async def test_hotel_portal_still_rejects_unrecognised_tag_shapes(mocked_db):
+    await seed_client(hotel_id="hotel-a")
+
+    response = await request("GET", "/client-portal/linens/NOT-A-TAG", client_token())
+
+    assert response.status_code == 400

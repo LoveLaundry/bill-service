@@ -132,7 +132,11 @@ def _hotel_linen_query(scope: dict, query: dict | None = None) -> dict:
 
 async def _hotel_linen_by_code(code: str, scope: dict) -> tuple[dict, dict]:
     linen_code = str(code or "").strip().upper()
-    if not is_valid_structured_id(linen_code):
+    # The hotel portal also resolves labels printed before checksummed tags
+    # existed (`LL-0001`, `LL-7K4P92`, `BSG-00001`). Staff scanning routes stay
+    # strict: this relaxed path is only used by `/client-portal/linens/...`.
+    legacy_tag = re.fullmatch(r"(?:LL-[A-Z0-9]{4,12}|[A-Z]{2,5}-\d{4,8})", linen_code)
+    if not is_valid_structured_id(linen_code) and not legacy_tag:
         raise HTTPException(status_code=400, detail="Unsupported tag code format")
     query = _hotel_linen_query(scope, {"linen_id": linen_code})
     doc = await linens_collection.find_one(query)
@@ -195,6 +199,14 @@ ACTION_STATUS_MAP: dict = {
     # Hotel-side outbound scan: same custody step and status as `collect`, but
     # kept in the catalogue so scanners can submit the named action they show.
     "linen_out": "COLLECTED",
+    # Hotel-side receipt confirmation: closes the DELIVERED -> AT_CLIENT step
+    # the default transition matrix already allows, so linen can re-enter the
+    # collection cycle instead of stalling at DELIVERED.
+    "confirm_receipt": "AT_CLIENT",
+    # Laundry-side recovery: returns found/repaired linen to sellable stock.
+    # Without it the MISSING/DAMAGED -> IN_STOCK rules in the policy matrix
+    # could never be reached by a scan.
+    "restock": "IN_STOCK",
     "receive": "AT_LAUNDRY",
     "start_wash": "WASHING",
     "complete_wash": "DRYING",
@@ -214,6 +226,8 @@ ACTION_STATUS_MAP: dict = {
 ACTION_CUSTODY: dict = {
     "collect": "hotel",
     "linen_out": "hotel",
+    "confirm_receipt": "hotel",
+    "restock": "laundry",
     "receive": "laundry",
     "start_wash": "laundry",
     "complete_wash": "laundry",
@@ -230,7 +244,7 @@ CUSTODY_GROUPS: list = [
     {
         "custody": "hotel",
         "label": "Hotel Hands",
-        "description": "Linens leaving a hotel for the laundry",
+        "description": "Linens leaving a hotel for the laundry, and deliveries confirmed back",
     },
     {
         "custody": "laundry",
@@ -253,6 +267,8 @@ TERMINAL_ACTIONS = {"retire"}
 ACTION_LABELS: dict = {
     "collect": "Collect",
     "linen_out": "Linen Out",
+    "confirm_receipt": "Confirm Receipt",
+    "restock": "Restock",
     "receive": "Receive",
     "start_wash": "Start Wash",
     "complete_wash": "Complete Wash",
