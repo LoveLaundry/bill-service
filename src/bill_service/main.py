@@ -1,5 +1,6 @@
 import asyncio
 import traceback
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -59,7 +60,36 @@ if SENTRY_DSN:
         traces_sample_rate=0.1,
     )
 
-app = FastAPI(title="Bills, Receiving & Deliveries Service", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup: ensure indexes and launch the sync worker; shutdown: drain
+    audit fallbacks, stop the worker and close connections."""
+    global _sync_task
+    try:
+        await ensure_indexes()
+    except Exception:
+        logger.exception("Failed to ensure MongoDB indexes on startup")
+
+    if settings.sync_enabled and not ON_VERCEL:
+        _sync_task = asyncio.create_task(synchronization_service.run_worker())
+    yield
+    if _sync_task is not None:
+        _sync_task.cancel()
+        try:
+            await _sync_task
+        except (asyncio.CancelledError, Exception):
+            logger.debug("non-fatal error suppressed", exc_info=True)
+        _sync_task = None
+    try:
+        from .router_utils import flush_pending_audits
+
+        await flush_pending_audits()
+    except Exception:
+        logger.exception("Failed to flush pending audit entries on shutdown")
+    await close_all()
+
+
+app = FastAPI(lifespan=lifespan, title="Bills, Receiving & Deliveries Service", version="1.0.0")
 
 from .security import apply_security
 
@@ -118,39 +148,7 @@ app.include_router(client_shop_orders_router)
 app.include_router(admin_database_router)
 app.include_router(cron_router)
 
-# Background sync worker: MAIN -> SECONDARY replication with retry/backoff.
 _sync_task: asyncio.Task | None = None
-
-
-@app.on_event("startup")
-async def startup_event():
-    try:
-        await ensure_indexes()
-    except Exception:
-        logger.exception("Failed to ensure MongoDB indexes on startup")
-
-    if settings.sync_enabled and not ON_VERCEL:
-        global _sync_task
-        _sync_task = asyncio.create_task(synchronization_service.run_worker())
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    global _sync_task
-    if _sync_task is not None:
-        _sync_task.cancel()
-        try:
-            await _sync_task
-        except (asyncio.CancelledError, Exception):
-            logger.debug("non-fatal error suppressed", exc_info=True)
-        _sync_task = None
-    try:
-        from .router_utils import flush_pending_audits
-
-        await flush_pending_audits()
-    except Exception:
-        logger.exception("Failed to flush pending audit entries on shutdown")
-    await close_all()
 
 
 @app.get("/live")
