@@ -47,6 +47,9 @@ client_accounts_collection: AsyncIOMotorCollection = _db.get_collection("client_
 company_settings_collection: AsyncIOMotorCollection = _db.get_collection("company_settings")
 # Client-raised invoice disputes (client portal writes, staff reads).
 invoice_disputes_collection: AsyncIOMotorCollection = _db.get_collection("invoice_disputes")
+# Daily records workbook: per-day vehicle logs and free-text remarks.
+vehicle_logs_collection: AsyncIOMotorCollection = _db.get_collection("vehicle_logs")
+daily_records_collection: AsyncIOMotorCollection = _db.get_collection("daily_records")
 
 # Sync infrastructure collections live alongside business data in MAIN.
 sync_status_collection: AsyncIOMotorCollection = _db.get_collection("sync_status")
@@ -138,6 +141,12 @@ async def ensure_indexes():
     await audit_collection.create_index("user_id")
     await audit_collection.create_index("entity_id")
     await audit_collection.create_index("laundry_id")
+
+    # Daily records indexes
+    await vehicle_logs_collection.create_index([("laundry_id", 1), ("log_date", 1)])
+    await daily_records_collection.create_index(
+        [("laundry_id", 1), ("date", 1)], unique=True
+    )
     # TTL: counter docs carry expire_at; Mongo reaps them automatically.
     await rate_limit_counters_collection.create_index("expire_at", expireAfterSeconds=0)
 
