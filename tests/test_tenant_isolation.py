@@ -109,6 +109,37 @@ def test_scoped_query_shapes():
     assert tenancy.scoped_query({}, tenancy.LOVE_LAUNDRY_ID)["$or"]
 
 
+def test_scoped_query_is_strict_when_migration_flag_off(monkeypatch):
+    """Phase 3.16: without ALLOW_LEGACY_UNSTAMPED, unstamped documents are
+    invisible to every tenant — including LoveLaundry."""
+    monkeypatch.delenv("ALLOW_LEGACY_UNSTAMPED", raising=False)
+    scoped = tenancy.scoped_query({"a": 1}, tenancy.LOVE_LAUNDRY_ID)
+    assert scoped == {"a": 1, "laundry_id": tenancy.LOVE_LAUNDRY_ID}
+    assert tenancy.laundry_match(tenancy.LOVE_LAUNDRY_ID) == {
+        "laundry_id": tenancy.LOVE_LAUNDRY_ID
+    }
+
+
+def test_assert_same_laundry_denies_unstamped_when_flag_off(monkeypatch):
+    monkeypatch.delenv("ALLOW_LEGACY_UNSTAMPED", raising=False)
+    with pytest.raises(HTTPException) as exc:
+        tenancy.assert_same_laundry({"_id": "x"}, tenancy.LOVE_LAUNDRY_ID)
+    assert exc.value.status_code == 404
+    # Stamped documents still resolve normally.
+    tenancy.assert_same_laundry(
+        {"laundry_id": tenancy.LOVE_LAUNDRY_ID}, tenancy.LOVE_LAUNDRY_ID
+    )
+    with pytest.raises(HTTPException):
+        tenancy.assert_same_laundry({"laundry_id": "other"}, tenancy.LOVE_LAUNDRY_ID)
+
+
+def test_unstamped_document_is_lovelaundry_only_while_flag_on(monkeypatch):
+    monkeypatch.setenv("ALLOW_LEGACY_UNSTAMPED", "1")
+    tenancy.assert_same_laundry({"_id": "x"}, tenancy.LOVE_LAUNDRY_ID)
+    with pytest.raises(HTTPException):
+        tenancy.assert_same_laundry({"_id": "x"}, LAUNDRY_A)
+
+
 async def test_stamp_only_touches_unstamped(mocked_db):
     await mocked_db["bills_collection"].insert_many([
         {"n": 1},

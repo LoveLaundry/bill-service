@@ -60,6 +60,10 @@ TENANT_COLLECTIONS: Sequence[str] = (
     "rewashes",
     "monthly_entries",
     "linen_category_mappings",
+    "client_accounts",
+    "company_settings",
+    "manual_references",
+    "live_clocks",
 )
 
 

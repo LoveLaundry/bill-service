@@ -25,6 +25,9 @@ os.environ.setdefault("SECONDARY_MASTER_KEY", "test-only-secondary-master-key")
 os.environ.setdefault("LOCAL_MASTER_KEY", "test-only-local-master-key")
 os.environ.setdefault("ENCRYPTION_MODE", "single")
 os.environ.setdefault("RATE_LIMIT_STORE", "memory")
+# Fixtures seed pre-tenancy (unstamped) documents; the suite runs in
+# "migration in flight" mode. Strict mode is covered by dedicated tests.
+os.environ.setdefault("ALLOW_LEGACY_UNSTAMPED", "1")
 
 import pytest
 from mongomock_motor import AsyncMongoMockClient
