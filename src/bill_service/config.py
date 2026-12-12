@@ -1,5 +1,38 @@
-from pydantic import AliasChoices, Field
+import os
+
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Canonical production frontend origins. Single source of truth for the
+# default CORS allowlist — localhost origins are only added in development.
+PRODUCTION_CORS_ORIGINS = [
+    "https://lovelaundry-manager.vercel.app",
+    "https://system-lovelaundry-lk.vercel.app",
+    "https://lovelaundry-shop-app.vercel.app",
+    "https://shop.lovelaundry.lk",
+    "https://hotel.lovelaundry.lk",
+    "https://linen.lovelaundry.lk",
+    "https://hotels-manager-amber.vercel.app",
+    "https://hotels-manager.vercel.app",
+    "https://shops-manager.vercel.app",
+    "https://public.lovelaundry.lk",
+]
+
+LOCAL_DEV_CORS_ORIGINS = [
+    "http://localhost",
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://localhost:5175",
+    "http://localhost:5176",
+    "http://127.0.0.1:5173",
+    "http://localhost:8101",
+    "http://127.0.0.1:8101",
+    "http://localhost:8820",
+    "http://127.0.0.1:8820",
+]
+
+_DEV_ENVIRONMENTS = {"development", "dev", "local", "test"}
 
 
 class Settings(BaseSettings):
@@ -11,26 +44,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("MONGO_URI", "DATABASE_URL"),
     )
     mongo_db_name: str = "bills"
-    cors_origins: list[str] = [
-        "https://lovelaundry-manager.vercel.app",
-        "https://system-lovelaundry-lk.vercel.app",
-        "https://lovelaundry-shop-app.vercel.app",
-        "https://hotels-manager-amber.vercel.app",
-        "https://hotels-manager.vercel.app",
-        "https://shops-manager.vercel.app",
-        "https://public.lovelaundry.lk",
-        "http://localhost",
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://localhost:5174",
-        "http://localhost:5175",
-        "http://localhost:5176",
-        "http://127.0.0.1:5173",
-        "http://localhost:8101",
-        "http://127.0.0.1:8101",
-        "http://localhost:8820",
-        "http://127.0.0.1:8820",
-    ]
+    cors_origins: list[str] = list(PRODUCTION_CORS_ORIGINS)
+    environment: str = Field(default="production", validation_alias=AliasChoices("ENVIRONMENT", "APP_ENV"))
 
     # ─── Three-database architecture (new) ─────────────────────────────────
     # MAIN        — production source of truth (all normal reads/writes).
@@ -54,6 +69,38 @@ class Settings(BaseSettings):
     mongodb_local_db: str | None = Field(
         default=None, validation_alias=AliasChoices("MONGODB_LOCAL_DB")
     )
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_csv_origins(cls, value):
+        # CORS_ORIGINS may arrive as a comma-separated string rather than JSON.
+        if isinstance(value, str):
+            return [o.strip() for o in value.split(",") if o.strip()]
+        return value
+
+    def is_development(self) -> bool:
+        return self.environment.strip().lower() in _DEV_ENVIRONMENTS
+
+    def resolved_cors_origins(self) -> list[str]:
+        """Single source of truth for the CORS allowlist.
+
+        Precedence: ``ALLOWED_ORIGINS`` env (platform-injected, CSV) >
+        ``cors_origins`` setting (``CORS_ORIGINS`` env / .env / default).
+        Localhost dev origins are appended only outside production.
+        """
+        env = os.getenv("ALLOWED_ORIGINS", "").strip()
+        if env:
+            origins = [
+                o.strip()
+                for o in env.split(",")
+                if o.strip() and o.strip() != "*"
+            ]
+            if origins:
+                return list(dict.fromkeys(origins))
+        origins = [o for o in self.cors_origins if o.strip() and o.strip() != "*"]
+        if self.is_development():
+            origins += [o for o in LOCAL_DEV_CORS_ORIGINS if o not in origins]
+        return list(dict.fromkeys(origins))
 
     # ─── Sync worker tuning ────────────────────────────────────────────────
     sync_retry_max_attempts: int = Field(default=5, validation_alias=AliasChoices("SYNC_RETRY_MAX_ATTEMPTS"))

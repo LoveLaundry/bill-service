@@ -43,7 +43,7 @@ def _origin_allowed(websocket: WebSocket) -> bool:
     ).strip()
     if not origin:
         return True
-    allowed = {str(value).rstrip("/") for value in settings.cors_origins}
+    allowed = {str(value).rstrip("/") for value in settings.resolved_cors_origins()}
     return origin.rstrip("/") in allowed
 
 

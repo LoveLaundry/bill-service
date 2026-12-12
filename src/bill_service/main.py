@@ -42,56 +42,11 @@ import sentry_sdk
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# CORS configuration
-try:
-    ALLOWED_ORIGINS_ENV = os.getenv("ALLOWED_ORIGINS", "")
-    if ALLOWED_ORIGINS_ENV:
-        ALLOWED_ORIGINS = [origin.strip() for origin in ALLOWED_ORIGINS_ENV.split(",") if origin.strip()]
-    else:
-        # Production fallback — restrict to known domains
-        ALLOWED_ORIGINS = [
-            "https://lovelaundry-manager.vercel.app",
-            "https://system-lovelaundry-lk.vercel.app",
-            "https://lovelaundry-shop-app.vercel.app",
-            "https://hotels-manager-amber.vercel.app",
-            "https://hotels-manager.vercel.app",
-            "https://shops-manager.vercel.app",
-            "http://localhost",
-            "http://localhost:3000",
-            "http://localhost:5173",
-            "http://localhost:5174",
-            "http://localhost:5175",
-            "http://localhost:5176",
-            "http://127.0.0.1:5173",
-            "http://localhost:8101",
-            "http://127.0.0.1:8101",
-            "http://localhost:8820",
-            "http://127.0.0.1:8820",
-
-            "https://system-lovelaundry-lk.vercel.app",
-            "https://public.lovelaundry.lk",
-            "http://localhost:5173",
-            "http://localhost:3000",
-            "https://lovelaundry-manager.vercel.app",
-            "https://lovelaundry-shop-app.vercel.app",
-            "https://hotels-manager-amber.vercel.app",
-            "https://hotels-manager.vercel.app",
-            "https://shops-manager.vercel.app",
-            "http://localhost",
-            "http://localhost:5174",
-            "http://localhost:5175",
-            "http://localhost:5176",
-            "http://127.0.0.1:5173",
-            "http://localhost:8101",
-            "http://127.0.0.1:8101",
-            "http://localhost:8820",
-            "http://127.0.0.1:8820",
-        ]
-
-    logger.info(f"CORS configured with origins: {ALLOWED_ORIGINS}")
-except Exception as e:
-    logger.warning(f"CORS configuration failed, using defaults: {e}")
-    ALLOWED_ORIGINS = ["http://localhost:5173"]
+# CORS allowlist — single source of truth is Settings.resolved_cors_origins()
+# (ALLOWED_ORIGINS env override > cors_origins setting > prod defaults, with
+# localhost origins only outside production).
+ALLOWED_ORIGINS = settings.resolved_cors_origins()
+logger.info(f"CORS configured with origins: {ALLOWED_ORIGINS}")
 
 # Vercel sets VERCEL=1; background workers are unreliable in serverless.
 ON_VERCEL = os.getenv("VERCEL") == "1"
@@ -107,8 +62,7 @@ app = FastAPI(title="Bills, Receiving & Deliveries Service", version="1.0.0")
 
 from .security import apply_security
 
-origins = ALLOWED_ORIGINS if settings.cors_origins == ["*"] or not settings.cors_origins else settings.cors_origins
-apply_security(app, rate_limit=300, origins=origins)
+apply_security(app, rate_limit=300, origins=ALLOWED_ORIGINS)
 
 
 @app.exception_handler(Exception)
