@@ -74,3 +74,6 @@ reverse proxy for TLS. GitHub Actions deploys on push to `main`:
   `/opt/<repo>`) and runs `docker compose up -d --build --wait`. The server
   needs Docker Engine + the Compose plugin, and a `.env` file in the deploy
   directory — deploys never overwrite it.
+
+---
+BEYOND Software Creation by T.D Rasindu Dulshan Siriwardhana
