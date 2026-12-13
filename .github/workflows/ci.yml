@@ -31,3 +31,12 @@ jobs:
         run: pip install pip-audit
       - name: Audit dependencies
         run: pip-audit -r requirements.txt
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t ci-build .
+      - name: Validate compose file
+        run: docker compose config -q

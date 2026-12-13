@@ -3,13 +3,31 @@ name: Deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  deploy:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      vercel: ${{ steps.targets.outputs.vercel }}
+      vps: ${{ steps.targets.outputs.vps }}
+    steps:
+      - id: targets
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          echo "vercel=$([ -n "$VERCEL_TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "vps=$([ -n "$VPS_HOST" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  vercel:
+    needs: plan
+    if: needs.plan.outputs.vercel == 'true'
+    runs-on: ubuntu-latest
+    environment: production
     steps:
       - uses: actions/checkout@v4
       - uses: amondnet/vercel-action@v25
@@ -18,3 +36,60 @@ jobs:
           vercel-org-id: ${{ secrets.VERCEL_ORG_ID }}
           vercel-project-id: ${{ secrets.VERCEL_PROJECT_ID }}
           vercel-args: '--prod'
+
+  vps:
+    needs: plan
+    if: needs.plan.outputs.vps == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: vps-deploy-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_DEPLOY_PATH: ${{ vars.VPS_DEPLOY_PATH || format('/opt/{0}', github.event.repository.name) }}
+      VPS_KNOWN_HOSTS: ${{ vars.VPS_SSH_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "$VPS_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -H -p "${VPS_PORT:-22}" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          fi
+
+      - name: Sync sources to VPS
+        run: |
+          rsync -az --delete \
+            --include '/.env.example' \
+            --exclude '.git' \
+            --exclude 'node_modules' \
+            --exclude 'dist' \
+            --exclude '.env' \
+            --exclude '.env.*' \
+            --exclude '__pycache__' \
+            --exclude '.venv' \
+            --exclude '.pytest_cache' \
+            --exclude 'node-compile-cache' \
+            --exclude '*.pyc' \
+            --exclude 'tsconfig.tsbuildinfo' \
+            -e "ssh -i $HOME/.ssh/deploy_key -p ${VPS_PORT:-22} -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
+            ./ "${VPS_USER}@${VPS_HOST}:${VPS_DEPLOY_PATH%/}/"
+
+      - name: Build and restart services
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes "${VPS_USER}@${VPS_HOST}" \
+            "cd '${VPS_DEPLOY_PATH%/}' && docker compose up -d --build --wait --wait-timeout 300 && docker image prune -f"
+
+      - name: Verify deployment
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes "${VPS_USER}@${VPS_HOST}" \
+            "cd '${VPS_DEPLOY_PATH%/}' && docker compose ps"

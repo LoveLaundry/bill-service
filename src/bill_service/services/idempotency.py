@@ -94,6 +94,13 @@ async def find_previous(
     return doc if doc_laundry_id == laundry_id else None
 
 
+def scoped_key(
+    request: Request, user_id: str, laundry_id: str, entity_type: str
+) -> Optional[str]:
+    """Public wrapper for batch endpoints that record many ids per key."""
+    return _scoped_key(request, user_id, laundry_id, entity_type)
+
+
 async def _claim_key(key: str, entity_type: str) -> bool:
     """Atomically reserve ``key``; True when this caller won the upsert."""
     try:

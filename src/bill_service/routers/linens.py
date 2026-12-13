@@ -6,14 +6,16 @@ are re-exported through ``__getattr__`` for backward compatibility.
 """
 from ..auth_helper import require_capability
 from ..crypto_helper import get_search_token
-from ..database.main_db import linen_events_collection, linens_collection
+from ..database.main_db import idempotency_collection, linen_events_collection, linens_collection
 from ..live_clock import read_live_clock
 from ..models import LinenBulkCreate, LinenCreate, LinenEventListResponse, LinenListResponse, LinenStats, LinenTagGenerate, LinenUpdate
 from ..repositories.main_repository import bump_version, enqueue_delete
+from ..services import idempotency
 from ..services.tag_identity import is_valid_structured_id
 from ..tenancy import assert_same_laundry, owned_filter, resolve_laundry_id, scoped_query
+from bson import ObjectId
 from datetime import datetime, timedelta, timezone
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, Request, status
 from typing import Optional
 from .linens_common import _log_audit, _next_structured_sequence, _note_change, _owned_linen, _parse_object_id, _search_pattern, _serialize, _structured_id, _structured_scope, compat_router, router
 from . import linens_scanning as _linens_scanning
@@ -137,6 +139,7 @@ async def create_linen_bulk(
             "size": payload.size,
             "color": payload.color,
             "client_name": payload.client_name,
+            "client_name_search": get_search_token(payload.client_name),
             "department": payload.department,
             "hotel_id": payload.hotel_id,
             "hotel_code": code,
@@ -437,11 +440,30 @@ async def get_linen_stats(
 @router.post("/generate-tags", status_code=status.HTTP_201_CREATED)
 async def generate_linen_tags(
     payload: LinenTagGenerate,
+    request: Request,
     current_user: dict = Depends(require_capability("linen:write")),
 ):
     now = datetime.now(timezone.utc)
     laundry_id = resolve_laundry_id(current_user)
+
+    # Offline-queue replays resend X-Idempotency-Key: return the first batch
+    # instead of minting a second set of tags for the same request.
+    auth_id = str(current_user.get("auth_id") or current_user.get("user_id") or "")
+    batch_key = idempotency.scoped_key(request, auth_id, laundry_id, "linen_tag_batch")
+    if batch_key:
+        prior = await idempotency_collection.find_one({"key": batch_key})
+        prior_ids = [str(i) for i in (prior or {}).get("entity_ids") or []]
+        if prior_ids:
+            oids = [ObjectId(i) for i in prior_ids if ObjectId.is_valid(i)]
+            docs = await linens_collection.find(
+                {"_id": {"$in": oids}, "laundry_id": laundry_id}
+            ).to_list(length=None)
+            by_id = {str(d["_id"]): d for d in docs}
+            items = [_serialize(by_id[i]) for i in prior_ids if i in by_id]
+            return {"items": items, "count": len(items)}
+
     created = []
+    created_ids = []
     linen_ids = set()
 
     scope_key, code, item = _structured_scope(
@@ -473,6 +495,7 @@ async def generate_linen_tags(
             "size": payload.size,
             "color": payload.color,
             "client_name": payload.client_name,
+            "client_name_search": get_search_token(payload.client_name),
             "department": payload.department,
             "hotel_id": payload.hotel_id,
             "hotel_code": code,
@@ -490,7 +513,21 @@ async def generate_linen_tags(
         }
         result = await linens_collection.insert_one(doc)
         doc["_id"] = result.inserted_id
+        created_ids.append(str(result.inserted_id))
         created.append(_serialize(doc))
+
+    if batch_key and created_ids:
+        await idempotency_collection.update_one(
+            {"key": batch_key},
+            {
+                "$set": {
+                    "entity_type": "linen_tag_batch",
+                    "entity_ids": created_ids,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
 
     await _log_audit(current_user.get("user_id", ""), "generate_tags", "linen", f"count={len(created)}")
     await _note_change(laundry_id, "generate_tags")

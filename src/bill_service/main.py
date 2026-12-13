@@ -21,6 +21,7 @@ from .routers.events import router as events_router
 from .routers.dispatch import router as dispatch_router
 from .routers.loyalty import router as loyalty_router
 from .routers.dashboard import router as dashboard_router
+from .routers.daily_records import router as daily_records_router
 from .routers.day_close import router as day_close_router
 from .routers.day_money import router as day_money_router
 from .routers.gatepasses import router as gatepasses_router
@@ -133,6 +134,7 @@ app.include_router(loyalty_router)
 app.include_router(dashboard_router)
 app.include_router(day_close_router)
 app.include_router(day_money_router)
+app.include_router(daily_records_router)
 app.include_router(linens_router)
 app.include_router(linens_compat_router)
 app.include_router(client_linen_router)

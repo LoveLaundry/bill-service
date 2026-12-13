@@ -1,4 +1,4 @@
-"""Acceptance tests for TODO checklist `prompt-gatepass-monthly-billnumber`."""
+"""Acceptance tests for the monthly gate-pass bill-number format."""
 
 from datetime import datetime, timezone
 

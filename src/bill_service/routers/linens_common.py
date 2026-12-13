@@ -119,11 +119,14 @@ def _hotel_linen_query(scope: dict, query: dict | None = None) -> dict:
         ]
     }
     hotel_id = scope.get("hotel_id")
-    owner_filter = (
-        {"$or": [{"hotel_id": hotel_id}, legacy_hotel]}
-        if hotel_id
-        else legacy_hotel
-    )
+    if hotel_id:
+        owner_filter = {"$or": [{"hotel_id": hotel_id}, legacy_hotel]}
+    else:
+        # Name-only sessions (accounts not yet linked to a registry entity)
+        # resolve by name alone — the same rule `_client_query` applies to
+        # bills. Requiring `hotel_id` to be absent would hide every tag the
+        # tag generator stamps with a registry id.
+        owner_filter = name_filter
     filters = [owner_filter]
     if query:
         filters.append(dict(query))
