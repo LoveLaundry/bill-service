@@ -60,6 +60,13 @@ jobs:
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          # Fail with a clear message when the secret is empty, a public key,
+          # or has literal \n sequences instead of real newlines.
+          if ! ssh-keygen -y -f ~/.ssh/deploy_key > /dev/null 2>&1; then
+            echo "::error::VPS_SSH_KEY is not a usable private key. Store the private key (BEGIN OPENSSH PRIVATE KEY) with real newlines."
+            exit 1
+          fi
+          echo "Deploy key fingerprint: $(ssh-keygen -lf ~/.ssh/deploy_key | awk '{print $2}')"
           if [ -n "$VPS_KNOWN_HOSTS" ]; then
             printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           else
@@ -81,15 +88,15 @@ jobs:
             --exclude 'node-compile-cache' \
             --exclude '*.pyc' \
             --exclude 'tsconfig.tsbuildinfo' \
-            -e "ssh -i $HOME/.ssh/deploy_key -p ${VPS_PORT:-22} -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
+            -e "ssh -i $HOME/.ssh/deploy_key -p ${VPS_PORT:-22} -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes -o BatchMode=yes" \
             ./ "${VPS_USER}@${VPS_HOST}:${VPS_DEPLOY_PATH%/}/"
 
       - name: Build and restart services
         run: |
-          ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes "${VPS_USER}@${VPS_HOST}" \
+          ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
             "cd '${VPS_DEPLOY_PATH%/}' && docker compose up -d --build --wait --wait-timeout 300 && docker image prune -f"
 
       - name: Verify deployment
         run: |
-          ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes "${VPS_USER}@${VPS_HOST}" \
+          ssh -i ~/.ssh/deploy_key -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
             "cd '${VPS_DEPLOY_PATH%/}' && docker compose ps"
