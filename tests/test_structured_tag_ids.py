@@ -15,6 +15,23 @@ from bill_service.services.tag_identity import (
 from conftest import tenant_user
 
 
+def _req(path="/linens/generate-tags"):
+    """Minimal Request for calling the handler directly (idempotency reads it)."""
+    from starlette.requests import Request
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "query_string": b"",
+            "server": ("test", 80),
+            "client": ("test", 123),
+        }
+    )
+
+
 def test_structured_id_shape_and_checksum() -> None:
     assert item_code("BEDSHEET", "King Bedsheet") == "BS"
     assert series_and_number(1) == ("A", 1)
@@ -39,7 +56,7 @@ async def test_generate_tags_uses_hotel_code_and_start_number(mocked_db) -> None
         start_number=7,
     )
 
-    result = await lin.generate_linen_tags(payload, current_user=tenant_user())
+    result = await lin.generate_linen_tags(payload, request=_req(), current_user=tenant_user())
 
     assert result["count"] == 3
     assert [row["linen_id"] for row in result["items"]] == [
@@ -62,15 +79,15 @@ async def test_start_number_only_moves_a_counter_forward(mocked_db) -> None:
 
     first = await lin.generate_linen_tags(
         LinenTagGenerate(**base, quantity=1, start_number=20),
-        current_user=tenant_user(),
+        request=_req(), current_user=tenant_user(),
     )
     second = await lin.generate_linen_tags(
         LinenTagGenerate(**base, quantity=1, start_number=1),
-        current_user=tenant_user(),
+        request=_req(), current_user=tenant_user(),
     )
     jumped = await lin.generate_linen_tags(
         LinenTagGenerate(**base, quantity=1, start_number=50),
-        current_user=tenant_user(),
+        request=_req(), current_user=tenant_user(),
     )
 
     assert first["items"][0]["linen_id"] == "BSG-A0020XR"
@@ -90,7 +107,7 @@ async def test_sequences_are_scoped_to_hotel_and_laundry(mocked_db) -> None:
             hotel_id="goldi-sands",
             hotel_code="G",
         ),
-        current_user=tenant_user(),
+        request=_req(), current_user=tenant_user(),
     )
     other_hotel = await lin.generate_linen_tags(
         LinenTagGenerate(
@@ -101,7 +118,7 @@ async def test_sequences_are_scoped_to_hotel_and_laundry(mocked_db) -> None:
             hotel_id="other-hotel",
             hotel_code="H",
         ),
-        current_user=tenant_user(),
+        request=_req(), current_user=tenant_user(),
     )
     other_laundry = await lin.generate_linen_tags(
         LinenTagGenerate(
@@ -112,7 +129,7 @@ async def test_sequences_are_scoped_to_hotel_and_laundry(mocked_db) -> None:
             hotel_id="goldi-sands",
             hotel_code="G",
         ),
-        current_user=tenant_user(laundry_id=LAUNDRY_B),
+        request=_req(), current_user=tenant_user(laundry_id=LAUNDRY_B),
     )
 
     assert first["items"][0]["linen_id"] == "BSG-A0001XL"
@@ -142,6 +159,6 @@ async def test_invalid_hotel_code_is_rejected(mocked_db) -> None:
                 hotel_id="goldi-sands",
                 hotel_code="THIS-IS-TOO-LONG",
             ),
-            current_user=tenant_user(),
+            request=_req(), current_user=tenant_user(),
         )
     assert getattr(err.value, "status_code", None) == 400
