@@ -9,7 +9,7 @@ services:
       - path: .env
         required: false
     ports:
-      - "127.0.0.1:${PORT:-8001}:8000"
+      - "${PORT:-8001}:8000"
     restart: unless-stopped
     networks:
       - lovelaundry
