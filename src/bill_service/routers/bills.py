@@ -130,7 +130,10 @@ async def create_bill(
             and bill_hotel_id_for_check
             and quotation_hotel_id != bill_hotel_id_for_check
         )
-        if not linked_same_hotel and (
+        # The quotation's registry link is the authority the user sees in the
+        # platform tree: with no other hotel id to contradict it, accept.
+        quotation_is_authoritative = bool(quotation_hotel_id and not bill_hotel_id_for_check)
+        if not linked_same_hotel and not quotation_is_authoritative and (
             linked_different_hotel or not be.same_client_loose(payload.client_name, quotation_client)
         ):
             raise HTTPException(

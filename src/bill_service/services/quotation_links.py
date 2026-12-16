@@ -52,6 +52,33 @@ def _text(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+_resolved_db_names: dict[int, tuple[str, ...]] = {}
+
+
+async def _db_names(client: Any) -> tuple[str, ...]:
+    """Every database worth searching on this client, resolved once.
+
+    The configured/default names always come first; any other database on the
+    cluster is appended so a deployment with a custom quotation database name
+    still resolves links (the queries themselves stay tenant-scoped).
+    """
+    key = id(client)
+    cached = _resolved_db_names.get(key)
+    if cached:
+        return cached
+    names = list(DB_NAMES)
+    try:
+        for db_name in await client.list_database_names():
+            if db_name in names or db_name in {"admin", "local", "config"}:
+                continue
+            names.append(db_name)
+    except Exception:
+        pass
+    resolved = tuple(names)
+    _resolved_db_names[key] = resolved
+    return resolved
+
+
 async def _link_states(laundry_id: str) -> dict[str, dict[str, Any]]:
     """Return ``quotation id -> {has_link, active hotel ids}`` for a laundry."""
     lid = _text(laundry_id)
@@ -64,7 +91,7 @@ async def _link_states(laundry_id: str) -> dict[str, dict[str, Any]]:
     except Exception:
         return states
 
-    for db_name in DB_NAMES:
+    for db_name in await _db_names(client):
         try:
             cursor = client[db_name][LINKS_COLLECTION].find({"laundry_id": lid})
             async for link in cursor:
@@ -103,7 +130,7 @@ async def active_hotel_id_for_quotation(
         return None
 
     linked = False
-    for db_name in DB_NAMES:
+    for db_name in await _db_names(client):
         try:
             cursor = client[db_name][LINKS_COLLECTION].find(
                 {"quotation_id": qid, "laundry_id": lid}
@@ -127,7 +154,7 @@ async def active_hotel_id_for_quotation(
         q_oid: Any = ObjectId(qid)
     except Exception:
         q_oid = qid
-    for db_name in DB_NAMES:
+    for db_name in await _db_names(client):
         try:
             quotation = await client[db_name][QUOTATIONS_COLLECTION].find_one(
                 scoped_query({"_id": q_oid}, lid),
@@ -202,7 +229,7 @@ async def linked_quotation_ids_for_hotels(
         return list(found)
 
     # A legacy hotel_id still counts only where no explicit link state exists.
-    for db_name in DB_NAMES:
+    for db_name in await _db_names(client):
         try:
             cursor = client[db_name][QUOTATIONS_COLLECTION].find(
                 scoped_query({"hotel_id": {"$in": sorted(targets)}}, lid),

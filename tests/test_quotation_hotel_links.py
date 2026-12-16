@@ -347,3 +347,29 @@ async def test_bill_rejects_hotel_name_when_registry_ids_differ(mocked_db, monke
 
     assert raised.value.status_code == 400
     assert "Hotel mismatch" in raised.value.detail
+
+
+async def test_bill_trusts_quotation_link_when_it_has_no_other_hotel_id(mocked_db, monkeypatch):
+    quotation_id = str(ObjectId())
+    monkeypatch.setattr(
+        bills_router,
+        "get_quotation_prices",
+        AsyncMock(return_value=({"Sheet": {"price": 250.0, "category": None}}, "1.2.3 Vila")),
+    )
+    monkeypatch.setattr(
+        quotation_links,
+        "active_hotel_id_for_quotation",
+        AsyncMock(return_value="hotel-1"),
+    )
+
+    created = await bills_router.create_bill(
+        BillCreate(
+            quotation_id=quotation_id,
+            client_name="Villa 1.2.3",
+            items=[BillItemIn(item_name="Sheet", unit_price=999.0, quantity=2)],
+        ),
+        _user(),
+        request=SimpleNamespace(headers={}),
+    )
+
+    assert created["items"][0]["unit_price"] == 250.0
