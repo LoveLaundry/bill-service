@@ -154,7 +154,12 @@ def _align_usage_with_quotation(
             if target is None:
                 candidates = by_name.get(normalized[0], [])
                 if len(candidates) == 1:
-                    target = candidates[0]
+                    candidate = row_map[candidates[0]]
+                    candidate_spec = _normalized_item(candidate["item_name"], candidate["specification"])[1]
+                    # Only bridge a missing/blank specification, never one
+                    # named variant into another ("Blue" must not become "White").
+                    if not normalized[1] or not candidate_spec:
+                        target = candidates[0]
         final = target or key
         aligned[final] = aligned.get(final, 0) + qty
     return aligned
@@ -230,12 +235,16 @@ async def _build_rows(
     extras, ordered by usage desc, priced first, then name."""
     quotation = await _find_quotation(quotation_id, laundry_id) if laundry_id else None
     row_map: Dict[str, dict] = {}
+    # The line's base price is the default agreement price, specs or not.
+    default_prices: Dict[str, float] = {}
 
     if quotation:
         for li in quotation.get("line_items", []):
             name = li.get("item_name", "")
             category = li.get("category")
             base_price = float(li.get("unit_price") or li.get("price") or 0.0)
+            if name and base_price > 0:
+                default_prices[_normalized_item(name, None)[0]] = base_price
             specs = li.get("specifications") or []
             if specs:
                 for spec in specs:
@@ -264,12 +273,15 @@ async def _build_rows(
         if key in row_map:
             continue
         name, spec = _split_key(key)
+        # A specification the quotation does not list still belongs to the
+        # item: price it from the line's default instead of showing 'No price'.
+        default_price = default_prices.get(_normalized_item(name, None)[0], 0.0)
         row_map[key] = {
             "item_name": name,
             "specification": spec or "",
             "category": None,
-            "unit_price": 0.0,
-            "has_price": False,
+            "unit_price": default_price,
+            "has_price": default_price > 0,
         }
 
     rows = [

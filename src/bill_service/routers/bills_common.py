@@ -227,8 +227,19 @@ async def get_quotation_prices(quotation_id: str, laundry_id: str) -> tuple:
         name = item.get("item_name")
         if not name:
             continue
+        price = float(item.get("unit_price") or item.get("price") or 0.0)
+        if price <= 0:
+            # The line's default may live only on its specifications; a single
+            # distinct variant price is unambiguous enough to use as default.
+            spec_prices = {
+                float(spec.get("unit_price") or 0.0)
+                for spec in (item.get("specifications") or [])
+                if isinstance(spec, dict)
+            } - {0.0}
+            if len(spec_prices) == 1:
+                price = spec_prices.pop()
         prices[normalize_price_name(name)] = {
-            "price": item.get("unit_price") or item.get("price") or 0.0,
+            "price": price,
             "category": item.get("category"),
             "item_name": name,
         }

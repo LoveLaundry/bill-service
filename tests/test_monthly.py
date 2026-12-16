@@ -420,3 +420,34 @@ def test_history_usage_falls_back_to_the_only_named_row():
     row_map = {"Bed Sheet||": {"item_name": "Bed Sheet", "specification": ""}}
     aligned = _align_usage_with_quotation({"bed sheet||King": 7.0}, row_map)
     assert aligned == {"Bed Sheet||": 7.0}
+
+
+async def test_build_rows_prices_unlisted_spec_from_line_default(monkeypatch):
+    """The line's default price applies even when the received specification
+    is not one of the quotation's specifications."""
+    from bill_service.routers import monthly_common as mc
+
+    async def fake_find(_quotation_id, _laundry_id):
+        return {
+            "line_items": [
+                {
+                    "item_name": "Bath Towel",
+                    "unit_price": 100,
+                    "specifications": [{"specification": "White", "unit_price": 120}],
+                }
+            ]
+        }
+
+    async def fake_usage(_client_name, _laundry_id=None):
+        return {"Bath Towel||Blue": 4.0, "Bath Towel||White": 2.0}
+
+    monkeypatch.setattr(mc, "_find_quotation", fake_find)
+    monkeypatch.setattr(mc, "_historical_usage", fake_usage)
+
+    rows = await mc._build_rows("Hotel Amagi", "q-1", "lovelaundry")
+    by_spec = {(r["item_name"], r["specification"]): r for r in rows}
+
+    assert by_spec[("Bath Towel", "White")]["unit_price"] == 120.0
+    assert by_spec[("Bath Towel", "White")]["has_price"] is True
+    assert by_spec[("Bath Towel", "Blue")]["unit_price"] == 100.0
+    assert by_spec[("Bath Towel", "Blue")]["has_price"] is True
