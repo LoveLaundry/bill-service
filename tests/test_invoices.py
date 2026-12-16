@@ -89,6 +89,7 @@ async def test_cancel_releases_the_bills(mocked_db):
     cancelled = await invoices_router.cancel_invoice(created["id"], _user())
 
     assert cancelled["status"] == "CANCELLED"
+    assert cancelled["payment_status"] == "CANCELLED"
     stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
     assert "invoice_no" not in stored
     assert "invoice_id" not in stored

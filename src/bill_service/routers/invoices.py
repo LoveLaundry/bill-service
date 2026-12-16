@@ -435,7 +435,7 @@ async def cancel_invoice(
     now = datetime.now(timezone.utc)
     await invoices_collection.update_one(
         scoped_query({"_id": oid, "status": {"$ne": "CANCELLED"}}, laundry_id),
-        {"$set": {"status": "CANCELLED", "updated_at": now}},
+        {"$set": {"status": "CANCELLED", "payment_status": "CANCELLED", "updated_at": now}},
     )
     await bills_collection.update_many(
         scoped_query({"invoice_id": invoice_id}, laundry_id),
