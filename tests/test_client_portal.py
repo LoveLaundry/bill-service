@@ -6,6 +6,7 @@ rather than client-side addition, and that a guest of hotel A can never read a
 document of hotel B — including by guessing a record id.
 """
 from datetime import datetime, timezone
+from bson import ObjectId
 from unittest.mock import AsyncMock
 
 import pytest
@@ -629,6 +630,20 @@ async def test_dispute_status_filter_and_detail(mocked_db):
             dispute_id="000000000000000000000000", scope=scope
         )
     assert excinfo.value.status_code == 404
+
+    # The bill is flagged while the dispute is open and cleared on resolution.
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill_id)})
+    assert stored["has_open_dispute"] is True
+
+    from bill_service.routers import disputes as disputes_router
+
+    await disputes_router.resolve_dispute(
+        created["id"],
+        disputes_router.DisputeResolve(status="RESOLVED", resolution_note="Checked with the hotel"),
+        staff_session(),
+    )
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill_id)})
+    assert stored["has_open_dispute"] is False
 
 
 # ── public linen identity + QR ────────────────────────────────────────────────

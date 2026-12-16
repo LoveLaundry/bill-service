@@ -542,6 +542,7 @@ async def portal_bills(
                 "invoice_id": str(decrypted.get("invoice_id") or "") or None,
                 "invoice_no": decrypted.get("invoice_no"),
                 "invoiced_at": _stamp(decrypted.get("invoiced_at")),
+                "has_open_dispute": bool(decrypted.get("has_open_dispute")),
             }
         )
 
@@ -616,6 +617,7 @@ async def portal_bill_detail(
         "invoice_id": str(decrypted.get("invoice_id") or "") or None,
         "invoice_no": decrypted.get("invoice_no"),
         "invoiced_at": _stamp(decrypted.get("invoiced_at")),
+        "has_open_dispute": bool(decrypted.get("has_open_dispute")),
     }
 
 
@@ -1264,6 +1266,9 @@ async def create_invoice_dispute(
     }
     result = await invoice_disputes_collection.insert_one(doc)
     doc["_id"] = result.inserted_id
+    await bills_collection.update_one(
+        {"_id": oid}, {"$set": {"has_open_dispute": True, "updated_at": now}}
+    )
     return _serialize_dispute(doc)
 
 

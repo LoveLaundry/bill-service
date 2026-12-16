@@ -13,7 +13,7 @@ from ..auth_helper import require_capability
 from ..crypto_helper import get_search_token
 from bson import ObjectId
 
-from ..database.main_db import invoice_disputes_collection, invoices_collection
+from ..database.main_db import bills_collection, invoice_disputes_collection, invoices_collection
 from ..router_utils import log_audit, parse_object_id
 from ..tenancy import resolve_laundry_id, scoped_query
 
@@ -121,6 +121,22 @@ async def resolve_dispute(
         raise HTTPException(status_code=404, detail="Dispute not found")
 
     doc = await invoice_disputes_collection.find_one({"_id": oid})
+    bill_id = str((doc or {}).get("bill_id") or "")
+    if bill_id and status_value not in {"OPEN", "UNDER_REVIEW"}:
+        still_open_bill = await invoice_disputes_collection.find_one(
+            {
+                "bill_id": bill_id,
+                "status": {"$in": ["OPEN", "UNDER_REVIEW"]},
+                "_id": {"$ne": oid},
+            }
+        )
+        if not still_open_bill:
+            try:
+                await bills_collection.update_one(
+                    {"_id": ObjectId(bill_id)}, {"$set": {"has_open_dispute": False}}
+                )
+            except Exception:
+                pass
     invoice_id = str((doc or {}).get("invoice_id") or "")
     if invoice_id and status_value not in {"OPEN", "UNDER_REVIEW"}:
         still_open = await invoice_disputes_collection.find_one(

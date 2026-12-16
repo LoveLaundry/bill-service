@@ -405,6 +405,7 @@ class BillModel(BaseModel):
     invoice_id: Optional[str] = None
     invoice_no: Optional[str] = None
     invoiced_at: Optional[datetime] = None
+    has_open_dispute: Optional[bool] = None
     created_at: datetime
     updated_at: datetime
 
