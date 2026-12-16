@@ -4,6 +4,7 @@ Split from `monthly.py`; feature modules import from here and
 `monthly.py` re-exports attributes via ``__getattr__``.
 """
 import calendar
+import logging
 import re
 from ..app_time import month_bounds
 from ..crypto_helper import decrypt_dict, get_search_token
@@ -20,6 +21,8 @@ from typing import Dict, List, Optional
 
 
 router = APIRouter(prefix="/monthly", tags=["monthly"])
+
+log = logging.getLogger("bill_service")
 
 
 MONTH_SENSITIVE_FIELDS = ["client_name", "notes"]
@@ -86,8 +89,17 @@ async def _find_quotation(quotation_id: Optional[str], laundry_id: str) -> Optio
             qu = await coll.find_one(scoped_query({"_id": q_oid}, laundry_id))
             if qu:
                 return decrypt_dict(qu, QUOTATION_SENSITIVE_FIELDS)
-        except Exception:
+        except Exception as exc:
+            # Never silent: a decrypt/read failure here is exactly what makes
+            # every price in the monthly grid disappear.
+            log.warning(
+                "monthly: could not read quotation %s from %s: %s",
+                quotation_id,
+                db_name,
+                exc,
+            )
             continue
+    log.debug("monthly: quotation %s not found for laundry %s", quotation_id, laundry_id)
     return None
 
 
@@ -102,6 +114,50 @@ def _split_key(key: str):
 
 def _item_unit(item_name: str) -> str:
     return "kg" if "curtain" in item_name.casefold() else "pcs"
+
+
+def _normalized_item(name: str, spec: Optional[str]) -> tuple[str, str]:
+    """Case/whitespace-insensitive identity used to reconcile history with a
+    quotation. Display names stay untouched; only matching uses this."""
+    def squash(value: Optional[str]) -> str:
+        return re.sub(r"\s+", " ", value or "").strip().casefold()
+    return squash(name), squash(spec)
+
+
+def _align_usage_with_quotation(
+    usage: Dict[str, float], row_map: Dict[str, dict]
+) -> Dict[str, float]:
+    """Point historical usage at the quotation row that denotes the same item.
+
+    Gate passes and quotations are typed independently, so "Bed Sheet" and
+    "Bed sheet" (or a missing vs. blank specification) used to produce two
+    rows: a priced quotation row with no quantity and an unpriced history row
+    carrying all of it. Matching normalizes both sides and falls back to the
+    item name only when the quotation has exactly one row for it.
+    """
+    if not row_map:
+        return usage
+    by_identity: Dict[tuple[str, str], str] = {}
+    by_name: Dict[str, List[str]] = {}
+    for key, row in row_map.items():
+        name, spec = _normalized_item(row["item_name"], row["specification"])
+        by_identity[(name, spec)] = key
+        by_name.setdefault(name, []).append(key)
+
+    aligned: Dict[str, float] = {}
+    for key, qty in usage.items():
+        target = key if key in row_map else None
+        if target is None:
+            name, spec = _split_key(key)
+            normalized = _normalized_item(name, spec)
+            target = by_identity.get(normalized)
+            if target is None:
+                candidates = by_name.get(normalized[0], [])
+                if len(candidates) == 1:
+                    target = candidates[0]
+        final = target or key
+        aligned[final] = aligned.get(final, 0) + qty
+    return aligned
 
 
 def _next_month_doc(client_name: str, kind: str, year: int, month: int, laundry_id: str) -> dict:
@@ -184,12 +240,14 @@ async def _build_rows(
             if specs:
                 for spec in specs:
                     key = _item_key(name, spec.get("specification"))
+                    spec_price = float(spec.get("unit_price") or 0.0)
+                    price = spec_price if spec_price > 0 else base_price
                     row_map[key] = {
                         "item_name": name,
                         "specification": spec.get("specification") or "",
                         "category": category,
-                        "unit_price": float(spec.get("unit_price") or base_price or 0.0),
-                        "has_price": bool(spec.get("unit_price") or base_price),
+                        "unit_price": price,
+                        "has_price": price > 0,
                     }
             else:
                 key = _item_key(name, None)
@@ -198,10 +256,10 @@ async def _build_rows(
                     "specification": "",
                     "category": category,
                     "unit_price": base_price,
-                    "has_price": bool(base_price),
+                    "has_price": base_price > 0,
                 }
 
-    usage = await _historical_usage(client_name, laundry_id)
+    usage = _align_usage_with_quotation(await _historical_usage(client_name, laundry_id), row_map)
     for key in usage:
         if key in row_map:
             continue

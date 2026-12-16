@@ -384,3 +384,39 @@ async def test_matrix_invalid_kind_rejected():
     with pytest.raises(HTTPException) as exc:
         await m.get_monthly_matrix("orders", CLIENT, Y, MO, current_user=user())
     assert exc.value.status_code == 400
+
+def test_history_usage_aligns_to_quotation_rows():
+    """Spelling differences must not split one item into a priced row with no
+    quantity and an unpriced row carrying all of it."""
+    from bill_service.routers.monthly_common import _align_usage_with_quotation
+
+    row_map = {
+        "Bed Sheet||": {"item_name": "Bed Sheet", "specification": ""},
+        "Curtain||Blackout": {"item_name": "Curtain", "specification": "Blackout"},
+        "Curtain||Sheer": {"item_name": "Curtain", "specification": "Sheer"},
+    }
+    aligned = _align_usage_with_quotation(
+        {
+            "Bed sheet||": 12.0,
+            "bed sheet||": 3.0,
+            "Curtain||blackout": 5.0,
+            "Curtain||Linen": 2.0,
+            "Towel||": 4.0,
+        },
+        row_map,
+    )
+
+    assert aligned["Bed Sheet||"] == 15.0
+    assert aligned["Curtain||Blackout"] == 5.0
+    # Two curtain variants: no name-only fallback, the unknown spec stays put.
+    assert aligned["Curtain||Linen"] == 2.0
+    assert aligned["Towel||"] == 4.0
+    assert "Bed sheet||" not in aligned
+
+
+def test_history_usage_falls_back_to_the_only_named_row():
+    from bill_service.routers.monthly_common import _align_usage_with_quotation
+
+    row_map = {"Bed Sheet||": {"item_name": "Bed Sheet", "specification": ""}}
+    aligned = _align_usage_with_quotation({"bed sheet||King": 7.0}, row_map)
+    assert aligned == {"Bed Sheet||": 7.0}
