@@ -93,6 +93,7 @@ DEPENDENT_MODULES = [
     "bill_service.routers.client_shop_orders",
     "bill_service.routers.gatepasses",
     "bill_service.routers.invoices",
+    "bill_service.routers.disputes",
     "bill_service.routers.shop_bill_common",
     "bill_service.routers.shop_bills_legacy",
     "bill_service.routers.shop_bills_templates",

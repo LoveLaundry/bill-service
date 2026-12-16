@@ -17,6 +17,7 @@ from .routers.client_shop_orders import router as client_shop_orders_router
 from .routers.cron import router as cron_router
 from .routers.linen_identity import router as linen_identity_router
 from .routers.deliveries import router as deliveries_router
+from .routers.disputes import router as disputes_router
 from .routers.events import router as events_router
 from .routers.dispatch import router as dispatch_router
 from .routers.loyalty import router as loyalty_router
@@ -127,6 +128,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 app.include_router(bills_router)
 app.include_router(invoices_router)
+app.include_router(disputes_router)
 app.include_router(gatepasses_router)
 app.include_router(adjustments_router)
 app.include_router(deliveries_router)

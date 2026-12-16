@@ -375,3 +375,42 @@ async def test_hotel_can_dispute_the_invoice_document(mocked_db):
             scope=scope,
         )
     assert raised.value.status_code == 409
+
+
+async def test_staff_dispute_queue_lists_and_resolves(mocked_db):
+    from bill_service.routers import disputes as disputes_router
+
+    await mocked_db["invoice_disputes_collection"].insert_one(
+        {
+            "laundry_id": LAUNDRY,
+            "client_name": CLIENT,
+            "client_name_search": get_search_token(CLIENT),
+            "invoice_id": str(ObjectId()),
+            "invoice_no": "INV-QUEUE",
+            "reason": "Amount looks wrong",
+            "amount": 250.0,
+            "status": "OPEN",
+            "created_at": datetime.now(timezone.utc),
+            "updated_at": datetime.now(timezone.utc),
+        }
+    )
+    user = {**_user(), "laundries": [{"id": LAUNDRY, "role": "ADMIN", "status": "ACTIVE"}]}
+
+    queue = await disputes_router.list_disputes(
+        status="OPEN", client_name=None, q=None, skip=0, limit=50, current_user=user
+    )
+    assert queue["total"] == 1
+    assert queue["items"][0]["invoice_no"] == "INV-QUEUE"
+
+    resolved = await disputes_router.resolve_dispute(
+        queue["items"][0]["id"],
+        disputes_router.DisputeResolve(status="RESOLVED", resolution_note="Re-issued the invoice"),
+        user,
+    )
+    assert resolved["status"] == "RESOLVED"
+    assert resolved["resolution_note"] == "Re-issued the invoice"
+
+    open_only = await disputes_router.list_disputes(
+        status="OPEN", client_name=None, q=None, skip=0, limit=50, current_user=user
+    )
+    assert open_only["total"] == 0
