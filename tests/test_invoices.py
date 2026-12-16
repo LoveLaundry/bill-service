@@ -118,6 +118,20 @@ async def test_hotel_portal_sees_its_invoice_and_the_bill_tag(mocked_db):
         SimpleNamespace(headers={}),
         _user(),
     )
+    await mocked_db["payments_collection"].insert_one(
+        encrypt_dict(
+            {
+                "laundry_id": LAUNDRY,
+                "client_name_search": get_search_token(CLIENT),
+                "bill_id": bill,
+                "amount": 250.0,
+                "payment_date": datetime.now(timezone.utc),
+                "payment_method": "CASH",
+                "reference": "R-1",
+            },
+            ["client_name", "notes"],
+        )
+    )
     scope = {"laundry_id": LAUNDRY, "client_name": CLIENT, "client_type": "HOTEL"}
 
     listed = await client_portal.portal_invoices(q=None, status_filter=None, payment_status=None, skip=0, limit=50, scope=scope)
@@ -126,6 +140,7 @@ async def test_hotel_portal_sees_its_invoice_and_the_bill_tag(mocked_db):
 
     detail = await client_portal.portal_invoice_detail(listed["items"][0]["id"], scope=scope)
     assert [entry["id"] for entry in detail["bills"]] == [bill]
+    assert [payment["amount"] for payment in detail["payments"]] == [250.0]
 
     bill_defaults = dict(
         payment_status=None,

@@ -705,7 +705,35 @@ async def portal_invoice_detail(
                 "payment_status": clean.get("payment_status"),
             }
         )
-    return {**_serialize_portal_invoice(decrypted), "bills": bills}
+
+    # The money trail behind the invoice, newest first. Scoped by the same
+    # hotel filter as the bills, so another hotel's receipts can never appear.
+    payments: List[dict] = []
+    bill_id_texts = [entry["id"] for entry in bills if entry["id"]]
+    if bill_id_texts:
+        payment_cursor = (
+            payments_collection.find(
+                _and(await _client_query(scope), {"bill_id": {"$in": bill_id_texts}})
+            )
+            .sort("payment_date", -1)
+            .limit(200)
+        )
+        async for pay in payment_cursor:
+            clean_pay = decrypt_dict(pay, PAYMENT_SENSITIVE)
+            payments.append(
+                {
+                    "id": str(clean_pay.get("_id") or ""),
+                    "bill_id": clean_pay.get("bill_id"),
+                    "amount": _money(clean_pay.get("amount")),
+                    "payment_date": _stamp(clean_pay.get("payment_date")),
+                    "payment_method": clean_pay.get("payment_method"),
+                    "reference": clean_pay.get("reference"),
+                    "status": clean_pay.get("status"),
+                    "reversed_at": _stamp(clean_pay.get("reversed_at")),
+                }
+            )
+
+    return {**_serialize_portal_invoice(decrypted), "bills": bills, "payments": payments}
 
 
 # ── Shop portal ────────────────────────────────────────────────────────────────
