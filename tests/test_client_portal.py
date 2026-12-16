@@ -595,7 +595,7 @@ async def test_dispute_list_is_scoped_to_the_hotel(mocked_db):
     )
 
     result = await client_portal.list_invoice_disputes(
-        status=None, skip=0, limit=50, scope=scope
+        status=None, invoice_id=None, bill_id=None, skip=0, limit=50, scope=scope
     )
     assert result["total"] == 1
     assert result["items"][0]["manual_bill_number"] == "B-OWN"
@@ -609,12 +609,12 @@ async def test_dispute_status_filter_and_detail(mocked_db):
     )
 
     open_only = await client_portal.list_invoice_disputes(
-        status="OPEN", skip=0, limit=50, scope=scope
+        status="OPEN", invoice_id=None, bill_id=None, skip=0, limit=50, scope=scope
     )
     assert open_only["total"] == 1
 
     resolved_only = await client_portal.list_invoice_disputes(
-        status="RESOLVED", skip=0, limit=50, scope=scope
+        status="RESOLVED", invoice_id=None, bill_id=None, skip=0, limit=50, scope=scope
     )
     assert resolved_only["total"] == 0
 

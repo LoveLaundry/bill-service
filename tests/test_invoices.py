@@ -344,3 +344,34 @@ async def test_hotel_portal_lists_receipts_with_bill_and_invoice(mocked_db):
     assert receipt["payment_method"] == "CASH"
     assert receipt["reference"] == "R-9"
     assert receipt["invoice_no"] == "INV-RCPT"
+
+
+async def test_hotel_can_dispute_the_invoice_document(mocked_db):
+    bill = await _seed_bill(mocked_db)
+    created = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-DISP", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+    scope = {"laundry_id": LAUNDRY, "client_name": CLIENT, "client_type": "HOTEL"}
+
+    dispute = await client_portal.create_invoice_document_dispute(
+        created["id"],
+        client_portal.InvoiceDisputeCreate(reason="Amount looks wrong"),
+        scope=scope,
+    )
+    assert dispute["invoice_id"] == created["id"]
+    assert dispute["invoice_no"] == "INV-DISP"
+
+    listed = await client_portal.list_invoice_disputes(
+        status=None, invoice_id=created["id"], bill_id=None, skip=0, limit=50, scope=scope
+    )
+    assert listed["total"] == 1
+
+    with pytest.raises(HTTPException) as raised:
+        await client_portal.create_invoice_document_dispute(
+            created["id"],
+            client_portal.InvoiceDisputeCreate(reason="Again"),
+            scope=scope,
+        )
+    assert raised.value.status_code == 409

@@ -1206,6 +1206,8 @@ def _serialize_dispute(doc: dict) -> dict:
     return {
         "id": str(doc.get("_id") or ""),
         "bill_id": doc.get("bill_id"),
+        "invoice_id": doc.get("invoice_id"),
+        "invoice_no": doc.get("invoice_no"),
         "manual_bill_number": doc.get("manual_bill_number"),
         "reason": doc.get("reason"),
         "details": doc.get("details"),
@@ -1264,9 +1266,58 @@ async def create_invoice_dispute(
     return _serialize_dispute(doc)
 
 
+@router.post("/invoices/{invoice_id}/dispute", status_code=201)
+async def create_invoice_document_dispute(
+    invoice_id: str,
+    payload: InvoiceDisputeCreate,
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    """Flag the invoice document itself, not one of its bills."""
+    try:
+        oid = ObjectId(invoice_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    invoice = await invoices_collection.find_one({**_invoice_query(scope), "_id": oid})
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    existing = await invoice_disputes_collection.find_one(
+        _and(
+            await _client_query(scope),
+            {"invoice_id": invoice_id, "status": {"$in": list(DISPUTE_OPEN_STATUSES)}},
+        )
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="An open dispute already exists for this invoice")
+
+    now = datetime.now(timezone.utc)
+    doc = {
+        "laundry_id": scope["laundry_id"],
+        "client_name": scope["client_name"],
+        "client_name_search": get_search_token(scope["client_name"]),
+        "client_type": scope.get("client_type"),
+        "hotel_id": scope.get("hotel_id"),
+        "bill_id": None,
+        "invoice_id": invoice_id,
+        "invoice_no": invoice.get("invoice_no"),
+        "reason": payload.reason.strip(),
+        "details": payload.details,
+        "amount": payload.amount,
+        "status": "OPEN",
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = await invoice_disputes_collection.insert_one(doc)
+    doc["_id"] = result.inserted_id
+    return _serialize_dispute(doc)
+
+
 @router.get("/disputes")
 async def list_invoice_disputes(
     status: Optional[str] = Query(None),
+    invoice_id: Optional[str] = Query(None),
+    bill_id: Optional[str] = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -1274,6 +1325,10 @@ async def list_invoice_disputes(
     query = await _client_query(scope)
     if status:
         query = _and(query, {"status": status.strip().upper()})
+    if invoice_id:
+        query = _and(query, {"invoice_id": invoice_id})
+    if bill_id:
+        query = _and(query, {"bill_id": bill_id})
 
     total = await invoice_disputes_collection.count_documents(query)
     cursor = (
