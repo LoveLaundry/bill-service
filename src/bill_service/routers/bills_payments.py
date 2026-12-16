@@ -162,6 +162,15 @@ async def create_payment(
     await idempotency.record_created(
         request, auth_id, "payment", serialized_pay["id"], laundry_id
     )
+    # Keep the grouping invoice's paid state in step with its bills.
+    invoice_id = dec_bill.get("invoice_id")
+    if invoice_id:
+        try:
+            from .invoices import refresh_invoice_totals
+
+            await refresh_invoice_totals(str(invoice_id))
+        except Exception:
+            logger.warning("Could not refresh invoice %s after payment", invoice_id, exc_info=True)
     return serialized_pay
 
 
@@ -290,6 +299,15 @@ async def reverse_payment(
             status_code=409,
             detail="The bill changed while reversing; nothing was altered. Try again.",
         )
+
+    invoice_id = bill.get("invoice_id")
+    if invoice_id:
+        try:
+            from .invoices import refresh_invoice_totals
+
+            await refresh_invoice_totals(str(invoice_id))
+        except Exception:
+            logger.warning("Could not refresh invoice %s after reversal", invoice_id, exc_info=True)
 
     return {
         "reversed": True,

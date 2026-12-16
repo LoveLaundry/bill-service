@@ -40,6 +40,19 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+async def _refresh_invoice_for_bill(bill_doc: dict) -> None:
+    """Recompute a bill's grouping invoice after the bill's money changed."""
+    invoice_id = bill_doc.get("invoice_id")
+    if not invoice_id:
+        return
+    try:
+        from .invoices import refresh_invoice_totals
+
+        await refresh_invoice_totals(str(invoice_id))
+    except Exception:
+        logger.warning("Could not refresh invoice %s after a bill change", invoice_id, exc_info=True)
+
+
 @router.post("", response_model=BillModel, status_code=status.HTTP_201_CREATED)
 async def create_bill(
     payload: BillCreate,
@@ -881,6 +894,8 @@ async def update_bill_status(
     updated_doc = await bills_collection.find_one({"_id": oid})
     serialized = _serialize(updated_doc)
 
+    await _refresh_invoice_for_bill(updated_doc)
+
     new_version = await bump_version("bill", oid)
     await enqueue_sync("bill", oid, new_version)
     serialized = await attach_verification_to("bill", oid, serialized)
@@ -984,6 +999,8 @@ async def edit_bill(
     updated_doc = await bills_collection.find_one({"_id": oid})
     serialized = _serialize(updated_doc)
 
+    await _refresh_invoice_for_bill(updated_doc)
+
     new_version = await bump_version("bill", oid)
     await enqueue_sync("bill", oid, new_version)
     serialized = await attach_verification_to("bill", oid, serialized)
@@ -1006,6 +1023,7 @@ async def delete_bill(
 ):
     laundry_id = resolve_laundry_id(current_user)
     oid = _parse_object_id(bill_id)
+    existing = await bills_collection.find_one(owned_filter(oid, laundry_id))
     # Prefer Cancellation / status CANCELLED instead of hard delete
     result = await bills_collection.update_one(
         owned_filter(oid, laundry_id),
@@ -1020,6 +1038,8 @@ async def delete_bill(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Bill not found"
         )
+
+    await _refresh_invoice_for_bill(existing or {})
 
     new_version = await bump_version("bill", oid)
     await enqueue_sync("bill", oid, new_version)

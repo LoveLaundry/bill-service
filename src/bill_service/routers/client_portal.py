@@ -625,6 +625,7 @@ def _serialize_portal_invoice(doc: dict) -> dict:
         "total_paid": _money(doc.get("total_paid")),
         "total_outstanding": _money(doc.get("total_outstanding")),
         "status": doc.get("status") or "ISSUED",
+        "payment_status": doc.get("payment_status") or "ISSUED",
         "date_from": doc.get("date_from"),
         "date_to": doc.get("date_to"),
         "notes": doc.get("notes"),
@@ -637,6 +638,7 @@ def _serialize_portal_invoice(doc: dict) -> dict:
 async def portal_invoices(
     q: str | None = Query(None, max_length=120),
     status_filter: str | None = Query(None, alias="status"),
+    payment_status: str | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -644,6 +646,8 @@ async def portal_invoices(
     query = _invoice_query(scope)
     if status_filter:
         query = {**query, "status": status_filter.strip().upper()}
+    if payment_status:
+        query = {**query, "payment_status": payment_status.strip().upper()}
     if q:
         query = {**query, "invoice_no": {"$regex": q.strip(), "$options": "i"}}
     total = await invoices_collection.count_documents(query)

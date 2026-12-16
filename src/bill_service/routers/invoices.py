@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from ..auth_helper import require_capability
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
 from ..database.main_db import bills_collection, invoices_collection
-from ..models import InvoiceCreate, InvoiceListResponse, InvoiceModel
+from ..models import InvoiceCreate, InvoiceListResponse, InvoiceModel, InvoicePaymentCreate, PaymentCreate
 from ..router_utils import log_audit, parse_object_id
 from ..services import idempotency
 from ..tenancy import resolve_laundry_id, scoped_query
@@ -50,6 +50,7 @@ def _serialize(doc: dict) -> dict:
         "total_paid": _money(doc.get("total_paid")),
         "total_outstanding": _money(doc.get("total_outstanding")),
         "status": doc.get("status") or "ISSUED",
+        "payment_status": doc.get("payment_status") or "ISSUED",
         "date_from": doc.get("date_from"),
         "date_to": doc.get("date_to"),
         "notes": doc.get("notes"),
@@ -82,6 +83,7 @@ async def _load_bills(bill_ids: List[str], laundry_id: str) -> List[dict]:
 async def list_invoices(
     client_name: Optional[str] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
+    payment_status: Optional[str] = Query(None),
     q: Optional[str] = Query(None, max_length=120),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
@@ -93,6 +95,8 @@ async def list_invoices(
         query = {**query, "client_name_search": get_search_token(client_name.strip())}
     if status_filter:
         query = {**query, "status": status_filter.strip().upper()}
+    if payment_status:
+        query = {**query, "payment_status": payment_status.strip().upper()}
     if q:
         query = {**query, "invoice_no": {"$regex": q.strip(), "$options": "i"}}
 
@@ -110,11 +114,157 @@ async def get_invoice(
     current_user: dict = Depends(require_capability("bill:read")),
 ):
     laundry_id = resolve_laundry_id(current_user)
+    refreshed = await refresh_invoice_totals(invoice_id, laundry_id)
+    if not refreshed:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return _serialize(refreshed)
+
+
+async def refresh_invoice_totals(
+    invoice_id: str, laundry_id: Optional[str] = None
+) -> Optional[dict]:
+    """Recompute an invoice's money from its bills (the source of truth).
+
+    Called after every bill payment, reversal or cancellation and on invoice
+    reads, so an invoice can never disagree with the bills it groups. The
+    reverse direction - marking an invoice paid - goes through the payment
+    endpoint, which pays the bills.
+    """
+    try:
+        oid = ObjectId(str(invoice_id))
+    except (InvalidId, TypeError):
+        return None
+    query: dict = {"_id": oid}
+    if laundry_id:
+        query = scoped_query(query, laundry_id)
+    doc = await invoices_collection.find_one(query)
+    if not doc:
+        return None
+    if str(doc.get("status") or "").upper() == "CANCELLED":
+        return decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS)
+
+    bill_oids = []
+    for raw in doc.get("bill_ids") or []:
+        try:
+            bill_oids.append(ObjectId(str(raw)))
+        except (InvalidId, TypeError):
+            continue
+
+    total = paid = outstanding = 0.0
+    if bill_oids:
+        async for bill in bills_collection.find({"_id": {"$in": bill_oids}}):
+            if str(bill.get("payment_status") or "").upper() == "CANCELLED":
+                continue
+            grand = _money(bill.get("grand_total"))
+            bill_paid = _money(bill.get("paid_amount"))
+            total += grand
+            paid += bill_paid
+            outstanding += (
+                _money(bill.get("outstanding_amount"))
+                if bill.get("outstanding_amount") is not None
+                else max(grand - bill_paid, 0.0)
+            )
+
+    total, paid, outstanding = round(total, 2), round(paid, 2), round(outstanding, 2)
+    if paid <= 0.005:
+        payment_status = "ISSUED"
+    elif outstanding <= 0.005:
+        payment_status = "PAID"
+    else:
+        payment_status = "PARTIALLY_PAID"
+
+    await invoices_collection.update_one(
+        {"_id": oid},
+        {
+            "$set": {
+                "total_amount": total,
+                "total_paid": paid,
+                "total_outstanding": outstanding,
+                "payment_status": payment_status,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
+    )
+    updated = await invoices_collection.find_one({"_id": oid})
+    return decrypt_dict(updated or doc, INVOICE_SENSITIVE_FIELDS)
+
+
+@router.post("/{invoice_id}/payments", response_model=InvoiceModel)
+async def pay_invoice(
+    invoice_id: str,
+    payload: InvoicePaymentCreate,
+    current_user: dict = Depends(require_capability("payment:write")),
+):
+    """Apply one payment to an invoice by paying its bills, oldest first.
+
+    The bills are the ledger, so an invoice payment is not a separate number:
+    it is a set of per-bill payments that the invoice then re-derives from.
+    """
+    from types import SimpleNamespace
+
+    from .bills_payments import create_payment
+
+    laundry_id = resolve_laundry_id(current_user)
     oid = parse_object_id(invoice_id, "Invoice ID")
     doc = await invoices_collection.find_one(scoped_query({"_id": oid}, laundry_id))
     if not doc:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    return _serialize(decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS))
+    if str(doc.get("status") or "").upper() == "CANCELLED":
+        raise HTTPException(status_code=409, detail="A cancelled invoice cannot receive payments")
+
+    clean = decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS)
+    bill_oids = []
+    for raw in clean.get("bill_ids") or []:
+        try:
+            bill_oids.append(ObjectId(str(raw)))
+        except (InvalidId, TypeError):
+            continue
+
+    open_bills: List[tuple[str, float]] = []
+    cursor = bills_collection.find({"_id": {"$in": bill_oids}}).sort("created_at", 1)
+    async for bill in cursor:
+        if str(bill.get("payment_status") or "").upper() == "CANCELLED":
+            continue
+        balance = round(_money(bill.get("grand_total")) - _money(bill.get("paid_amount")), 2)
+        if balance > 0.005:
+            open_bills.append((str(bill["_id"]), balance))
+
+    remaining = round(float(payload.amount), 2)
+    allocations: List[tuple[str, float]] = []
+    for bill_id, balance in open_bills:
+        if remaining <= 0.005:
+            break
+        take = round(min(remaining, balance), 2)
+        allocations.append((bill_id, take))
+        remaining = round(remaining - take, 2)
+
+    if not allocations:
+        raise HTTPException(status_code=400, detail="Nothing is outstanding on this invoice")
+    if remaining > 0.005:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment exceeds the invoice balance by {remaining:.2f}",
+        )
+
+    # A synthetic request without an idempotency key: each allocation is still
+    # CAS-protected inside create_payment, and the invoice is derived after.
+    request = SimpleNamespace(headers={})
+    for bill_id, amount in allocations:
+        await create_payment(
+            bill_id,
+            PaymentCreate(
+                amount=amount,
+                payment_method=payload.payment_method,
+                payment_date=payload.payment_date,
+                reference=payload.reference,
+                notes=payload.notes,
+            ),
+            current_user,
+            request=request,
+        )
+
+    refreshed = await refresh_invoice_totals(invoice_id, laundry_id)
+    return _serialize(refreshed or clean)
 
 
 @router.post("", response_model=InvoiceModel, status_code=status.HTTP_201_CREATED)
@@ -232,6 +382,7 @@ async def _create_invoice(
         "total_paid": total_paid,
         "total_outstanding": total_outstanding,
         "status": "ISSUED",
+        "payment_status": "PARTIALLY_PAID" if total_paid > 0 and total_outstanding > 0 else "PAID" if total_paid > 0 else "ISSUED",
         "date_from": payload.date_from,
         "date_to": payload.date_to,
         "notes": payload.notes,

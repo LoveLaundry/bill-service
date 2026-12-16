@@ -119,7 +119,7 @@ async def test_hotel_portal_sees_its_invoice_and_the_bill_tag(mocked_db):
     )
     scope = {"laundry_id": LAUNDRY, "client_name": CLIENT, "client_type": "HOTEL"}
 
-    listed = await client_portal.portal_invoices(q=None, status_filter=None, skip=0, limit=50, scope=scope)
+    listed = await client_portal.portal_invoices(q=None, status_filter=None, payment_status=None, skip=0, limit=50, scope=scope)
     assert listed["total"] == 1
     assert listed["items"][0]["invoice_no"] == "INV-PORTAL"
 
@@ -164,3 +164,74 @@ async def test_resaving_a_fully_invoiced_set_returns_the_existing_invoice(mocked
     assert again["id"] == first["id"]
     assert again["invoice_no"] == "INV-FIRST"
     assert await mocked_db["invoices_collection"].count_documents({}) == 1
+
+
+async def test_bill_payment_updates_the_invoice_automatically(mocked_db):
+    """Bills are the ledger: paying them must move the invoice's paid state."""
+    from bill_service.models import PaymentCreate
+    from bill_service.routers import bills_payments
+
+    bill = await _seed_bill(mocked_db, grand=1000.0, paid=0.0)
+    created = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-AUTO", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+    pay = lambda amount: bills_payments.create_payment(
+        bill,
+        PaymentCreate(amount=amount, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+        _user(),
+        request=SimpleNamespace(headers={}),
+    )
+
+    await pay(400.0)
+    invoice = await invoices_router.refresh_invoice_totals(created["id"])
+    assert invoice["total_paid"] == 400.0
+    assert invoice["total_outstanding"] == 600.0
+    assert invoice["payment_status"] == "PARTIALLY_PAID"
+
+    await pay(600.0)
+    invoice = await invoices_router.refresh_invoice_totals(created["id"])
+    assert invoice["total_paid"] == 1000.0
+    assert invoice["total_outstanding"] == 0.0
+    assert invoice["payment_status"] == "PAID"
+
+
+async def test_invoice_payment_marks_its_bills(mocked_db):
+    """The other direction: paying an invoice pays the bills it groups."""
+    from bill_service.models import InvoicePaymentCreate
+
+    bill = await _seed_bill(mocked_db, grand=1000.0, paid=0.0)
+    created = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-PAY", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+
+    partial = await invoices_router.pay_invoice(
+        created["id"],
+        InvoicePaymentCreate(amount=250.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+        _user(),
+    )
+    assert partial["total_paid"] == 250.0
+    assert partial["payment_status"] == "PARTIALLY_PAID"
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
+    assert stored["paid_amount"] == 250.0
+    assert stored["payment_status"] == "PARTIALLY_PAID"
+
+    settled = await invoices_router.pay_invoice(
+        created["id"],
+        InvoicePaymentCreate(amount=750.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+        _user(),
+    )
+    assert settled["total_paid"] == 1000.0
+    assert settled["payment_status"] == "PAID"
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
+    assert stored["payment_status"] == "PAID"
+
+    with pytest.raises(HTTPException):
+        await invoices_router.pay_invoice(
+            created["id"],
+            InvoicePaymentCreate(amount=10.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+            _user(),
+        )

@@ -428,6 +428,16 @@ class InvoiceCreate(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=2000)
 
 
+class InvoicePaymentCreate(BaseModel):
+    """A payment applied to an invoice and allocated across its bills."""
+
+    amount: float = Field(gt=0)
+    payment_method: str = "CASH"
+    payment_date: datetime
+    reference: Optional[str] = None
+    notes: Optional[str] = None
+
+
 class InvoiceModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True)
 
@@ -444,6 +454,8 @@ class InvoiceModel(BaseModel):
     total_paid: float
     total_outstanding: float
     status: str = "ISSUED"
+    # Derived from the bills: ISSUED, PARTIALLY_PAID, PAID (or CANCELLED).
+    payment_status: str = "ISSUED"
     date_from: Optional[str] = None
     date_to: Optional[str] = None
     notes: Optional[str] = None
