@@ -376,6 +376,19 @@ async def test_hotel_can_dispute_the_invoice_document(mocked_db):
         )
     assert raised.value.status_code == 409
 
+    stored = await mocked_db["invoices_collection"].find_one({"_id": ObjectId(created["id"])})
+    assert stored["has_open_dispute"] is True
+
+    from bill_service.routers import disputes as disputes_router
+
+    await disputes_router.resolve_dispute(
+        dispute["id"],
+        disputes_router.DisputeResolve(status="RESOLVED", resolution_note="Checked"),
+        _user(),
+    )
+    stored = await mocked_db["invoices_collection"].find_one({"_id": ObjectId(created["id"])})
+    assert stored["has_open_dispute"] is False
+
 
 async def test_staff_dispute_queue_lists_and_resolves(mocked_db):
     from bill_service.routers import disputes as disputes_router

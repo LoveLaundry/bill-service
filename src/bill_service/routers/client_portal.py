@@ -720,6 +720,7 @@ def _serialize_portal_invoice(doc: dict) -> dict:
         "total_outstanding": _money(doc.get("total_outstanding")),
         "status": doc.get("status") or "ISSUED",
         "payment_status": doc.get("payment_status") or "ISSUED",
+        "has_open_dispute": bool(doc.get("has_open_dispute")),
         "date_from": doc.get("date_from"),
         "date_to": doc.get("date_to"),
         "notes": doc.get("notes"),
@@ -1310,6 +1311,10 @@ async def create_invoice_document_dispute(
     }
     result = await invoice_disputes_collection.insert_one(doc)
     doc["_id"] = result.inserted_id
+    # Denormalized so the invoice list can flag it without a per-row join.
+    await invoices_collection.update_one(
+        {"_id": oid}, {"$set": {"has_open_dispute": True, "updated_at": now}}
+    )
     return _serialize_dispute(doc)
 
 

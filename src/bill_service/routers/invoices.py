@@ -53,6 +53,7 @@ def _serialize(doc: dict) -> dict:
         "total_outstanding": _money(doc.get("total_outstanding")),
         "status": doc.get("status") or "ISSUED",
         "payment_status": doc.get("payment_status") or "ISSUED",
+        "has_open_dispute": bool(doc.get("has_open_dispute")),
         "date_from": doc.get("date_from"),
         "date_to": doc.get("date_to"),
         "notes": doc.get("notes"),

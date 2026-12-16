@@ -11,7 +11,9 @@ from pydantic import BaseModel, Field
 
 from ..auth_helper import require_capability
 from ..crypto_helper import get_search_token
-from ..database.main_db import invoice_disputes_collection
+from bson import ObjectId
+
+from ..database.main_db import invoice_disputes_collection, invoices_collection
 from ..router_utils import log_audit, parse_object_id
 from ..tenancy import resolve_laundry_id, scoped_query
 
@@ -119,6 +121,22 @@ async def resolve_dispute(
         raise HTTPException(status_code=404, detail="Dispute not found")
 
     doc = await invoice_disputes_collection.find_one({"_id": oid})
+    invoice_id = str((doc or {}).get("invoice_id") or "")
+    if invoice_id and status_value not in {"OPEN", "UNDER_REVIEW"}:
+        still_open = await invoice_disputes_collection.find_one(
+            {
+                "invoice_id": invoice_id,
+                "status": {"$in": ["OPEN", "UNDER_REVIEW"]},
+                "_id": {"$ne": oid},
+            }
+        )
+        if not still_open:
+            try:
+                await invoices_collection.update_one(
+                    {"_id": ObjectId(invoice_id)}, {"$set": {"has_open_dispute": False}}
+                )
+            except Exception:
+                pass
     await log_audit(
         current_user.get("auth_id", "system"),
         "DISPUTE_RESOLVE",
