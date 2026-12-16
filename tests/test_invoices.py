@@ -251,3 +251,27 @@ async def test_invoice_payment_marks_its_bills(mocked_db):
             InvoicePaymentCreate(amount=10.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
             _user(),
         )
+
+
+async def test_same_local_number_for_other_bills_is_renumbered(mocked_db):
+    """Two devices can mint the same local INV number; they must never fold
+    into one invoice and leave the second bill uninvoiced."""
+    bill_a = await _seed_bill(mocked_db)
+    bill_b = await _seed_bill(mocked_db, grand=700.0, paid=0.0)
+
+    first = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-COLLIDE", bill_ids=[bill_a]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+    second = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-COLLIDE", bill_ids=[bill_b]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+
+    assert second["id"] != first["id"]
+    assert second["invoice_no"] != "INV-COLLIDE"
+    assert await mocked_db["invoices_collection"].count_documents({}) == 2
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill_b)})
+    assert stored["invoice_no"] == second["invoice_no"]

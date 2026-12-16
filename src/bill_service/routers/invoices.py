@@ -352,7 +352,16 @@ async def _create_invoice(
         invoice_no = f"INV-{now:%Y%m%d}-{sequence:04d}"
     duplicate = await invoices_collection.find_one(scoped_query({"invoice_no": invoice_no}, laundry_id))
     if duplicate:
-        return _serialize(decrypt_dict(duplicate, INVOICE_SENSITIVE_FIELDS))
+        same_bills = {str(value) for value in duplicate.get("bill_ids") or []} == set(bill_ids)
+        if same_bills:
+            return _serialize(decrypt_dict(duplicate, INVOICE_SENSITIVE_FIELDS))
+        # Another device minted the same local number for different bills.
+        # Never fold them together: give this one a server number instead.
+        sequence = await invoices_collection.count_documents(scoped_query({}, laundry_id)) + 1
+        invoice_no = f"INV-{now:%Y%m%d}-{sequence:04d}"
+        while await invoices_collection.find_one(scoped_query({"invoice_no": invoice_no}, laundry_id)):
+            sequence += 1
+            invoice_no = f"INV-{now:%Y%m%d}-{sequence:04d}"
 
     total_amount = round(sum(_money(bill.get("grand_total")) for bill in bills), 2)
     total_paid = round(sum(_money(bill.get("paid_amount")) for bill in bills), 2)
