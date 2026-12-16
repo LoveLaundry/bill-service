@@ -308,3 +308,39 @@ async def test_invoice_payment_retry_with_the_same_key_pays_once(mocked_db):
     assert second["total_paid"] == 200.0
     stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
     assert stored["paid_amount"] == 200.0
+
+
+async def test_hotel_portal_lists_receipts_with_bill_and_invoice(mocked_db):
+    bill = await _seed_bill(mocked_db)
+    await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-RCPT", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+    await mocked_db["payments_collection"].insert_one(
+        encrypt_dict(
+            {
+                "laundry_id": LAUNDRY,
+                "client_name_search": get_search_token(CLIENT),
+                "bill_id": bill,
+                "amount": 300.0,
+                "payment_date": datetime.now(timezone.utc),
+                "payment_method": "CASH",
+                "reference": "R-9",
+                "status": "CONFIRMED",
+            },
+            ["client_name", "notes"],
+        )
+    )
+    scope = {"laundry_id": LAUNDRY, "client_name": CLIENT, "client_type": "HOTEL"}
+
+    listed = await client_portal.portal_payments(
+        date_from=None, date_to=None, skip=0, limit=50, scope=scope
+    )
+
+    assert listed["total"] == 1
+    receipt = listed["items"][0]
+    assert receipt["amount"] == 300.0
+    assert receipt["payment_method"] == "CASH"
+    assert receipt["reference"] == "R-9"
+    assert receipt["invoice_no"] == "INV-RCPT"

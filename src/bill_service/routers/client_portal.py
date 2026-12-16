@@ -605,10 +605,71 @@ async def portal_bill_detail(
     }
 
 
+# ── Payments ─────────────────────────────────────────────────────────────────
+@router.get("/payments")
+async def portal_payments(
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    """Receipts recorded against this hotel's bills, newest first.
+
+    Each row names the bill and the invoice it belonged to, so the hotel can
+    reconcile what it paid with the statement it received.
+    """
+    query = await _client_query(scope)
+    if date_from or date_to:
+        query = _and(query, _date_range("payment_date", date_from, date_to))
+
+    total = await payments_collection.count_documents(query)
+    cursor = payments_collection.find(query).sort("payment_date", -1).skip(skip).limit(limit)
+    receipts: List[dict] = []
+    async for pay in cursor:
+        receipts.append(decrypt_dict(pay, PAYMENT_SENSITIVE))
+
+    bill_ids = {str(receipt.get("bill_id")) for receipt in receipts if receipt.get("bill_id")}
+    bill_meta: Dict[str, dict] = {}
+    oids = []
+    for raw in bill_ids:
+        try:
+            oids.append(ObjectId(raw))
+        except Exception:
+            continue
+    if oids:
+        async for bill in bills_collection.find(
+            scoped_query({"_id": {"$in": oids}}, scope["laundry_id"]),
+            {"manual_bill_number": 1, "invoice_no": 1},
+        ):
+            bill_meta[str(bill["_id"])] = {
+                "manual_bill_number": bill.get("manual_bill_number"),
+                "invoice_no": bill.get("invoice_no"),
+            }
+
+    items = []
+    for receipt in receipts:
+        meta = bill_meta.get(str(receipt.get("bill_id")), {})
+        items.append(
+            {
+                "id": str(receipt.get("_id") or ""),
+                "bill_id": str(receipt.get("bill_id") or ""),
+                "bill_number": meta.get("manual_bill_number"),
+                "invoice_no": meta.get("invoice_no"),
+                "amount": _money(receipt.get("amount")),
+                "payment_date": _stamp(receipt.get("payment_date")),
+                "payment_method": receipt.get("payment_method"),
+                "reference": receipt.get("reference"),
+                "status": receipt.get("status"),
+                "reversed_at": _stamp(receipt.get("reversed_at")),
+            }
+        )
+    return {"total": total, "skip": skip, "limit": limit, "items": items}
+
+
 # ── Invoices ──────────────────────────────────────────────────────────────────
 # A bill is a charge; an invoice groups bills. The portal shows only invoices
 # that belong to this hotel, and only this hotel's bills inside them.
-
 INVOICE_SENSITIVE = ["client_name", "notes"]
 
 
