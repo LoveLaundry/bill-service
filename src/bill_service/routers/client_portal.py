@@ -622,6 +622,7 @@ async def portal_bill_detail(
 # ── Payments ─────────────────────────────────────────────────────────────────
 @router.get("/payments")
 async def portal_payments(
+    q: str | None = Query(None, max_length=120),
     date_from: str | None = Query(None),
     date_to: str | None = Query(None),
     skip: int = Query(0, ge=0),
@@ -636,6 +637,16 @@ async def portal_payments(
     query = await _client_query(scope)
     if date_from or date_to:
         query = _and(query, _date_range("payment_date", date_from, date_to))
+    query = _and(
+        query,
+        _portal_search(
+            q,
+            lambda term: [
+                {"reference": {"$regex": term, "$options": "i"}},
+                {"payment_method": {"$regex": term, "$options": "i"}},
+            ],
+        ),
+    )
 
     total = await payments_collection.count_documents(query)
     cursor = payments_collection.find(query).sort("payment_date", -1).skip(skip).limit(limit)
