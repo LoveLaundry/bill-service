@@ -22,7 +22,7 @@ from bson.errors import InvalidId
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, Query, Request, status
 from typing import Optional
-from .bills_common import BillEdit, DELIVERY_SENSITIVE_FIELDS, GATEPASS_SENSITIVE_FIELDS, SENSITIVE_FIELDS, _assert_items_within_billable_ceiling, _attach_receiving_date, _combine_name_filters, _gatepass_lookup_stage, _hotel_link_match, _item_unit, _merge_match, _owned_bill, _parse_object_id, _serialize, get_quotation_prices, log_audit, router
+from .bills_common import BillEdit, DELIVERY_SENSITIVE_FIELDS, GATEPASS_SENSITIVE_FIELDS, SENSITIVE_FIELDS, _assert_items_within_billable_ceiling, _attach_receiving_date, _combine_name_filters, _gatepass_lookup_stage, _hotel_link_match, _item_unit, _merge_match, _owned_bill, _parse_object_id, _serialize, get_quotation_prices, log_audit, lookup_quotation_price, router
 from . import bills_payments as _bills_payments
 from . import bills_common as _bills_common
 
@@ -228,7 +228,7 @@ async def create_bill(
                         ),
                     )
 
-                price_info = price_map.get(name, {"price": input_item.unit_price, "category": input_item.category})
+                price_info = lookup_quotation_price(price_map, name) or {"price": input_item.unit_price, "category": input_item.category}
                 unit_price = price_info["price"]
                 line_total = mul2(unit_price, qty)
                 bill_items_to_save.append(
@@ -245,7 +245,7 @@ async def create_bill(
             for name, billable_qty in billable_map.items():
                 if billable_qty <= 0:
                     continue
-                price_info = price_map.get(name)
+                price_info = lookup_quotation_price(price_map, name)
                 if not price_info:
                     raise HTTPException(
                         status_code=400,
@@ -342,10 +342,10 @@ async def create_bill(
                             f"{allowed} delivered (and not yet billed) on this gate pass."
                         ),
                     )
-                price_info = price_map.get(
-                    name,
-                    {"price": input_item.unit_price, "category": input_item.category},
-                )
+                price_info = lookup_quotation_price(price_map, name) or {
+                    "price": input_item.unit_price,
+                    "category": input_item.category,
+                }
                 unit_price = price_info["price"]
                 line_total = mul2(unit_price, qty)
                 bill_items_to_save.append(
@@ -363,13 +363,22 @@ async def create_bill(
             for name, qty in gp_map.items():
                 if qty <= 0:
                     continue
-                price_info = price_map.get(name)
+                price_info = lookup_quotation_price(price_map, name)
                 if not price_info:
+                    available = sorted({info.get("item_name") or key for key, info in price_map.items()})
+                    preview = ", ".join(available[:8]) + (
+                        f" (+{len(available) - 8} more)" if len(available) > 8 else ""
+                    )
                     raise HTTPException(
                         status_code=400,
                         detail=(
-                            f"Pricing rule for item '{name}' not defined. "
-                            "Link a quotation to the gate pass first."
+                            f"Pricing rule for item '{name}' not defined"
+                            + (f" in quotation {gp_quotation_id}" if gp_quotation_id else "")
+                            + (
+                                f". Items on the quotation: {preview}."
+                                if preview
+                                else ". Link a quotation to the gate pass first."
+                            )
                         ),
                     )
                 unit_price = price_info["price"]
@@ -397,7 +406,7 @@ async def create_bill(
         for input_item in payload.items:
             # Use price from quotation if available, otherwise pay what they passed
             name = input_item.item_name
-            price_info = price_map.get(name, {"price": input_item.unit_price, "category": input_item.category})
+            price_info = lookup_quotation_price(price_map, name) or {"price": input_item.unit_price, "category": input_item.category}
             unit_price = price_info["price"]
             line_total = mul2(unit_price, input_item.quantity)
             bill_items_to_save.append(

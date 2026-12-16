@@ -4,6 +4,7 @@ Split from `bills.py`; feature modules import from here and
 `bills.py` re-exports attributes via ``__getattr__``.
 """
 import logging
+import re
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import bills_collection, deliveries_collection, gatepasses_collection
 from ..models import BillItemIn
@@ -140,6 +141,34 @@ async def log_audit(
     return await canonical_log_audit(user_id, action, entity, entity_id, details, None, laundry_id)
 
 
+def normalize_price_name(name: str) -> str:
+    """Case/whitespace-insensitive item identity for quotation lookups."""
+    return re.sub(r"\s+", " ", (name or "").strip()).casefold()
+
+
+def lookup_quotation_price(price_map: Dict[str, dict], name: str) -> Optional[dict]:
+    """Find the agreed price for an item, tolerating spelling differences.
+
+    Gate passes and quotations are typed independently ("Bath Towel" vs
+    "Bath towel (White)"), so an exact string key used to make a perfectly
+    priced item look unpriced. An exact normalized match wins; a unique
+    prefix match is the only fallback, because billing the wrong variant is
+    worse than refusing.
+    """
+    key = normalize_price_name(name)
+    if not key:
+        return None
+    direct = price_map.get(name) or price_map.get(key)
+    if direct:
+        return direct
+    candidates = [
+        value
+        for candidate, value in price_map.items()
+        if candidate.startswith(key + " ") or key.startswith(candidate + " ")
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 async def get_quotation_prices(quotation_id: str, laundry_id: str) -> tuple:
     """Fetch quotation pricing (the agreed price list) for a client.
 
@@ -198,9 +227,10 @@ async def get_quotation_prices(quotation_id: str, laundry_id: str) -> tuple:
         name = item.get("item_name")
         if not name:
             continue
-        prices[name] = {
+        prices[normalize_price_name(name)] = {
             "price": item.get("unit_price") or item.get("price") or 0.0,
             "category": item.get("category"),
+            "item_name": name,
         }
     return prices, (q_decrypted.get("client_name") or "").strip() or None
 
