@@ -25,6 +25,7 @@ from .routers.daily_records import router as daily_records_router
 from .routers.day_close import router as day_close_router
 from .routers.day_money import router as day_money_router
 from .routers.gatepasses import router as gatepasses_router
+from .routers.invoices import router as invoices_router
 from .routers.linens import compat_router as linens_compat_router
 from .routers.linens import client_router as client_linen_router
 from .routers.linens import router as linens_router
@@ -125,6 +126,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 app.include_router(bills_router)
+app.include_router(invoices_router)
 app.include_router(gatepasses_router)
 app.include_router(adjustments_router)
 app.include_router(deliveries_router)

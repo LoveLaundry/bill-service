@@ -35,6 +35,7 @@ bill_templates_collection: AsyncIOMotorCollection = _db.get_collection("bill_tem
 legacy_invoices_collection: AsyncIOMotorCollection = _db.get_collection("legacy_invoices")
 rewashes_collection: AsyncIOMotorCollection = _db.get_collection("rewashes")
 monthly_entries_collection: AsyncIOMotorCollection = _db.get_collection("monthly_entries")
+invoices_collection: AsyncIOMotorCollection = _db.get_collection("invoices")
 linen_category_mappings_collection: AsyncIOMotorCollection = _db.get_collection("linen_category_mappings")
 linen_tag_sequences_collection: AsyncIOMotorCollection = _db.get_collection("linen_tag_sequences")
 manual_references_collection: AsyncIOMotorCollection = _db.get_collection("manual_references")

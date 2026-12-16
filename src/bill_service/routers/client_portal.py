@@ -36,6 +36,7 @@ from ..database.main_db import (
     deliveries_collection,
     gatepasses_collection,
     invoice_disputes_collection,
+    invoices_collection,
     payments_collection,
     shop_bills_collection,
 )
@@ -461,6 +462,7 @@ async def portal_bills(
     q: str | None = Query(None, max_length=120),
     date_from: str | None = Query(None),
     date_to: str | None = Query(None),
+    invoiced: bool | None = Query(None, description="Only bills inside an invoice (true) or outside one (false)"),
     sort: str | None = Query(None),
     order: str | None = Query(None),
     skip: int = Query(0, ge=0),
@@ -470,6 +472,13 @@ async def portal_bills(
     query = await _client_query(scope)
     if payment_status:
         query = {**query, "payment_status": payment_status.strip().upper()}
+    if invoiced is True:
+        query = _and(query, {"invoice_id": {"$exists": True, "$nin": [None, ""]}})
+    elif invoiced is False:
+        query = _and(
+            query,
+            {"$or": [{"invoice_id": {"$exists": False}}, {"invoice_id": None}, {"invoice_id": ""}]},
+        )
     query = _and(
         query,
         _date_range("created_at", date_from, date_to),
@@ -508,6 +517,9 @@ async def portal_bills(
                 "paid_amount": paid,
                 "balance": _money(grand - paid),
                 "payment_status": decrypted.get("payment_status"),
+                "invoice_id": str(decrypted.get("invoice_id") or "") or None,
+                "invoice_no": decrypted.get("invoice_no"),
+                "invoiced_at": _stamp(decrypted.get("invoiced_at")),
             }
         )
 
@@ -579,7 +591,109 @@ async def portal_bill_detail(
         "payment_status": decrypted.get("payment_status"),
         "notes": decrypted.get("notes"),
         "payments": payments,
+        "invoice_id": str(decrypted.get("invoice_id") or "") or None,
+        "invoice_no": decrypted.get("invoice_no"),
+        "invoiced_at": _stamp(decrypted.get("invoiced_at")),
     }
+
+
+# ── Invoices ──────────────────────────────────────────────────────────────────
+# A bill is a charge; an invoice groups bills. The portal shows only invoices
+# that belong to this hotel, and only this hotel's bills inside them.
+
+INVOICE_SENSITIVE = ["client_name", "notes"]
+
+
+def _invoice_query(scope: Dict[str, str]) -> dict:
+    clauses: List[dict] = [{"client_name_search": get_search_token(scope["client_name"])}]
+    hotel_id = scope.get("hotel_id")
+    if hotel_id:
+        clauses.append({"hotel_id": hotel_id})
+    return scoped_query({"$or": clauses}, scope["laundry_id"])
+
+
+def _serialize_portal_invoice(doc: dict) -> dict:
+    bill_ids = [str(value) for value in doc.get("bill_ids") or []]
+    return {
+        "id": str(doc.get("_id") or ""),
+        "invoice_no": doc.get("invoice_no") or "",
+        "client_name": doc.get("client_name") or "",
+        "hotel_id": doc.get("hotel_id"),
+        "bill_ids": bill_ids,
+        "bill_count": len(bill_ids),
+        "total_amount": _money(doc.get("total_amount")),
+        "total_paid": _money(doc.get("total_paid")),
+        "total_outstanding": _money(doc.get("total_outstanding")),
+        "status": doc.get("status") or "ISSUED",
+        "date_from": doc.get("date_from"),
+        "date_to": doc.get("date_to"),
+        "notes": doc.get("notes"),
+        "created_at": _stamp(doc.get("created_at")),
+        "updated_at": _stamp(doc.get("updated_at")),
+    }
+
+
+@router.get("/invoices")
+async def portal_invoices(
+    q: str | None = Query(None, max_length=120),
+    status_filter: str | None = Query(None, alias="status"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    query = _invoice_query(scope)
+    if status_filter:
+        query = {**query, "status": status_filter.strip().upper()}
+    if q:
+        query = {**query, "invoice_no": {"$regex": q.strip(), "$options": "i"}}
+    total = await invoices_collection.count_documents(query)
+    items: List[dict] = []
+    async for doc in invoices_collection.find(query).sort("created_at", -1).skip(skip).limit(limit):
+        items.append(_serialize_portal_invoice(decrypt_dict(doc, INVOICE_SENSITIVE)))
+    return {"total": total, "skip": skip, "limit": limit, "items": items}
+
+
+@router.get("/invoices/{invoice_id}")
+async def portal_invoice_detail(
+    invoice_id: str,
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    """One invoice and its bills - only if both belong to this hotel."""
+    try:
+        oid = ObjectId(invoice_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    doc = await invoices_collection.find_one({**_invoice_query(scope), "_id": oid})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    decrypted = decrypt_dict(doc, INVOICE_SENSITIVE)
+    client_query = await _client_query(scope)
+    bills: List[dict] = []
+    for raw in decrypted.get("bill_ids") or []:
+        try:
+            bill_oid = ObjectId(str(raw))
+        except Exception:
+            continue
+        bill = await bills_collection.find_one({**client_query, "_id": bill_oid})
+        if not bill:
+            continue
+        clean = decrypt_dict(bill, BILL_SENSITIVE)
+        grand = _money(clean.get("grand_total"))
+        paid = _money(clean.get("paid_amount"))
+        bills.append(
+            {
+                "id": str(clean.get("_id") or ""),
+                "manual_bill_number": clean.get("manual_bill_number"),
+                "created_at": _stamp(clean.get("created_at")),
+                "items": clean.get("items") or [],
+                "total_quantity": clean.get("total_quantity"),
+                "grand_total": grand,
+                "paid_amount": paid,
+                "balance": _money(grand - paid),
+                "payment_status": clean.get("payment_status"),
+            }
+        )
+    return {**_serialize_portal_invoice(decrypted), "bills": bills}
 
 
 # ── Shop portal ────────────────────────────────────────────────────────────────

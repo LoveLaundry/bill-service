@@ -1,0 +1,291 @@
+"""Invoices - bills grouped into the document a hotel is sent.
+
+A bill is the charge raised from a gate pass or a delivery. An invoice is the
+statement that groups one or more bills for one hotel. The invoice is the only
+place that decides a bill has been invoiced, and it stamps the bill with
+``invoice_id`` / ``invoice_no`` so every list can tag it without a join.
+
+Money is always recomputed here from the bills; a caller never sends totals.
+"""
+from datetime import datetime, timezone
+from typing import List, Optional
+
+from bson import ObjectId
+from bson.errors import InvalidId
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+
+from ..auth_helper import require_capability
+from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
+from ..database.main_db import bills_collection, invoices_collection
+from ..models import InvoiceCreate, InvoiceListResponse, InvoiceModel
+from ..router_utils import log_audit, parse_object_id
+from ..services import idempotency
+from ..tenancy import resolve_laundry_id, scoped_query
+
+router = APIRouter(prefix="/invoices", tags=["Invoices"])
+
+INVOICE_SENSITIVE_FIELDS = ["client_name", "notes"]
+BILL_SENSITIVE_FIELDS = ["client_name", "items", "notes"]
+
+INVOICE_STATUSES = {"ISSUED", "CANCELLED"}
+
+
+def _money(value) -> float:
+    try:
+        return round(float(value or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _serialize(doc: dict) -> dict:
+    bill_ids = [str(value) for value in doc.get("bill_ids") or []]
+    return {
+        "id": str(doc.get("_id") or ""),
+        "client_name": doc.get("client_name") or "",
+        "hotel_id": doc.get("hotel_id"),
+        "invoice_no": doc.get("invoice_no") or "",
+        "bill_ids": bill_ids,
+        "bill_count": len(bill_ids),
+        "total_amount": _money(doc.get("total_amount")),
+        "total_paid": _money(doc.get("total_paid")),
+        "total_outstanding": _money(doc.get("total_outstanding")),
+        "status": doc.get("status") or "ISSUED",
+        "date_from": doc.get("date_from"),
+        "date_to": doc.get("date_to"),
+        "notes": doc.get("notes"),
+        "created_at": doc.get("created_at"),
+        "updated_at": doc.get("updated_at"),
+    }
+
+
+async def _load_bills(bill_ids: List[str], laundry_id: str) -> List[dict]:
+    """Every bill, in the caller's tenant, or a precise error."""
+    unique = list(dict.fromkeys(bill_ids))
+    oids = []
+    for raw in unique:
+        try:
+            oids.append(ObjectId(raw))
+        except (InvalidId, TypeError):
+            raise HTTPException(status_code=400, detail=f"Invalid bill id: {raw}")
+    found = {}
+    async for doc in bills_collection.find(scoped_query({"_id": {"$in": oids}}, laundry_id)):
+        found[str(doc["_id"])] = doc
+    missing = [raw for raw in unique if raw not in found]
+    if missing:
+        raise HTTPException(
+            status_code=404, detail=f"Bill(s) not found: {', '.join(missing)}"
+        )
+    return [found[raw] for raw in unique]
+
+
+@router.get("", response_model=InvoiceListResponse)
+async def list_invoices(
+    client_name: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    q: Optional[str] = Query(None, max_length=120),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(require_capability("bill:read")),
+):
+    laundry_id = resolve_laundry_id(current_user)
+    query = scoped_query({}, laundry_id)
+    if client_name:
+        query = {**query, "client_name_search": get_search_token(client_name.strip())}
+    if status_filter:
+        query = {**query, "status": status_filter.strip().upper()}
+    if q:
+        query = {**query, "invoice_no": {"$regex": q.strip(), "$options": "i"}}
+
+    total = await invoices_collection.count_documents(query)
+    items = []
+    cursor = invoices_collection.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    async for doc in cursor:
+        items.append(_serialize(decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS)))
+    return {"items": items, "total": total}
+
+
+@router.get("/{invoice_id}", response_model=InvoiceModel)
+async def get_invoice(
+    invoice_id: str,
+    current_user: dict = Depends(require_capability("bill:read")),
+):
+    laundry_id = resolve_laundry_id(current_user)
+    oid = parse_object_id(invoice_id, "Invoice ID")
+    doc = await invoices_collection.find_one(scoped_query({"_id": oid}, laundry_id))
+    if not doc:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return _serialize(decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS))
+
+
+@router.post("", response_model=InvoiceModel, status_code=status.HTTP_201_CREATED)
+async def create_invoice(
+    payload: InvoiceCreate,
+    request: Request,
+    current_user: dict = Depends(require_capability("bill:write")),
+):
+    laundry_id = resolve_laundry_id(current_user)
+    auth_id = current_user.get("auth_id", "system")
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "invoice", invoices_collection
+    )
+    if replay is not None:
+        return _serialize(decrypt_dict(replay, INVOICE_SENSITIVE_FIELDS))
+
+    try:
+        return await _create_invoice(payload, current_user, request, owns_key)
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "invoice")
+        raise
+
+
+async def _create_invoice(
+    payload: InvoiceCreate,
+    current_user: dict,
+    request: Request,
+    owns_key: bool,
+) -> dict:
+    now = datetime.now(timezone.utc)
+    laundry_id = resolve_laundry_id(current_user)
+    auth_id = current_user.get("auth_id", "system")
+    bill_ids = list(dict.fromkeys(payload.bill_ids))
+    bill_docs = await _load_bills(bill_ids, laundry_id)
+    bills = [decrypt_dict(doc, BILL_SENSITIVE_FIELDS) for doc in bill_docs]
+
+    clients = {str(bill.get("client_name") or "").strip() for bill in bills}
+    clients.discard("")
+    if len(clients) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="An invoice can only cover one hotel. Split these bills by hotel first.",
+        )
+    client_name = next(iter(clients), "")
+    if not client_name:
+        raise HTTPException(status_code=400, detail="The selected bills have no hotel name.")
+
+    cancelled = [str(bill.get("_id")) for bill in bills if str(bill.get("payment_status") or "").upper() == "CANCELLED"]
+    if cancelled:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cancelled bill(s) cannot be invoiced: {', '.join(cancelled)}",
+        )
+
+    invoice_no = (payload.invoice_no or "").strip()
+    already_invoiced = [str(bill.get("_id")) for bill in bills if bill.get("invoice_id")]
+    if already_invoiced:
+        # A retry of the same invoice (save then print) is not a conflict.
+        existing = (
+            await invoices_collection.find_one(scoped_query({"invoice_no": invoice_no}, laundry_id))
+            if invoice_no
+            else None
+        )
+        if existing:
+            return _serialize(decrypt_dict(existing, INVOICE_SENSITIVE_FIELDS))
+        raise HTTPException(
+            status_code=409,
+            detail=f"Bill(s) already invoiced: {', '.join(already_invoiced)}",
+        )
+
+    if not invoice_no:
+        sequence = await invoices_collection.count_documents(scoped_query({}, laundry_id)) + 1
+        invoice_no = f"INV-{now:%Y%m%d}-{sequence:04d}"
+    duplicate = await invoices_collection.find_one(scoped_query({"invoice_no": invoice_no}, laundry_id))
+    if duplicate:
+        return _serialize(decrypt_dict(duplicate, INVOICE_SENSITIVE_FIELDS))
+
+    total_amount = round(sum(_money(bill.get("grand_total")) for bill in bills), 2)
+    total_paid = round(sum(_money(bill.get("paid_amount")) for bill in bills), 2)
+    total_outstanding = round(
+        sum(
+            _money(bill.get("outstanding_amount"))
+            if bill.get("outstanding_amount") is not None
+            else _money(bill.get("grand_total")) - _money(bill.get("paid_amount"))
+            for bill in bills
+        ),
+        2,
+    )
+    hotel_ids = {
+        str(bill.get("hotel_id")).strip().lower()
+        for bill in bills
+        if bill.get("hotel_id")
+    }
+
+    doc = {
+        "laundry_id": laundry_id,
+        "client_name": client_name,
+        "client_name_search": get_search_token(client_name),
+        "hotel_id": next(iter(hotel_ids)) if len(hotel_ids) == 1 else None,
+        "invoice_no": invoice_no,
+        "bill_ids": bill_ids,
+        "total_amount": total_amount,
+        "total_paid": total_paid,
+        "total_outstanding": total_outstanding,
+        "status": "ISSUED",
+        "date_from": payload.date_from,
+        "date_to": payload.date_to,
+        "notes": payload.notes,
+        "created_by": current_user.get("user_name") or auth_id,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+    result = await invoices_collection.insert_one(encrypt_dict(doc, INVOICE_SENSITIVE_FIELDS))
+    invoice_id = str(result.inserted_id)
+    await bills_collection.update_many(
+        scoped_query({"_id": {"$in": [ObjectId(raw) for raw in bill_ids]}}, laundry_id),
+        {
+            "$set": {
+                "invoice_id": invoice_id,
+                "invoice_no": invoice_no,
+                "invoiced_at": now,
+            }
+        },
+    )
+    await log_audit(
+        auth_id,
+        "create",
+        "invoice",
+        invoice_id,
+        details={"invoice_no": invoice_no, "bills": len(bill_ids), "total": total_amount},
+        laundry_id=laundry_id,
+    )
+    if owns_key:
+        await idempotency.record_created(request, auth_id, "invoice", invoice_id, laundry_id)
+
+    doc["_id"] = result.inserted_id
+    return _serialize(doc)
+
+
+@router.post("/{invoice_id}/cancel", response_model=InvoiceModel)
+async def cancel_invoice(
+    invoice_id: str,
+    current_user: dict = Depends(require_capability("bill:write")),
+):
+    """Cancel an invoice and release its bills so they can be re-invoiced."""
+    laundry_id = resolve_laundry_id(current_user)
+    oid = parse_object_id(invoice_id, "Invoice ID")
+    doc = await invoices_collection.find_one(scoped_query({"_id": oid}, laundry_id))
+    if not doc:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if str(doc.get("status") or "").upper() == "CANCELLED":
+        return _serialize(decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS))
+
+    now = datetime.now(timezone.utc)
+    await invoices_collection.update_one(
+        scoped_query({"_id": oid, "status": {"$ne": "CANCELLED"}}, laundry_id),
+        {"$set": {"status": "CANCELLED", "updated_at": now}},
+    )
+    await bills_collection.update_many(
+        scoped_query({"invoice_id": invoice_id}, laundry_id),
+        {"$unset": {"invoice_id": "", "invoice_no": "", "invoiced_at": ""}},
+    )
+    await log_audit(
+        current_user.get("auth_id", "system"),
+        "cancel",
+        "invoice",
+        invoice_id,
+        details={"invoice_no": doc.get("invoice_no")},
+        laundry_id=laundry_id,
+    )
+    updated = await invoices_collection.find_one(scoped_query({"_id": oid}, laundry_id))
+    return _serialize(decrypt_dict(updated or doc, INVOICE_SENSITIVE_FIELDS))

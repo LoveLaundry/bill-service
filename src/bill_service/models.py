@@ -401,12 +401,58 @@ class BillModel(BaseModel):
     delivery_ids: Optional[List[str]] = []
     receiving_date: Optional[datetime] = None
     notes: Optional[str] = None
+    # Set when this bill has been grouped into an invoice.
+    invoice_id: Optional[str] = None
+    invoice_no: Optional[str] = None
+    invoiced_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
 
 class BillListResponse(BaseModel):
     items: List[BillModel]
+    total: int
+
+
+# --- Invoices ---
+class InvoiceCreate(BaseModel):
+    """Group bills into one invoice.
+
+    Totals always come from the referenced bills; the client never sends money.
+    """
+
+    invoice_no: Optional[str] = Field(default=None, max_length=60)
+    bill_ids: List[str] = Field(min_length=1)
+    date_from: Optional[str] = Field(default=None, max_length=10)
+    date_to: Optional[str] = Field(default=None, max_length=10)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class InvoiceModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True)
+
+    id: PyObjectId = Field(
+        validation_alias=AliasChoices("_id", "id"),
+        serialization_alias="id",
+    )
+    client_name: str
+    hotel_id: Optional[str] = None
+    invoice_no: str
+    bill_ids: List[str]
+    bill_count: int = 0
+    total_amount: float
+    total_paid: float
+    total_outstanding: float
+    status: str = "ISSUED"
+    date_from: Optional[str] = None
+    date_to: Optional[str] = None
+    notes: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class InvoiceListResponse(BaseModel):
+    items: List[InvoiceModel]
     total: int
 
 
