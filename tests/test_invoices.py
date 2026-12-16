@@ -143,3 +143,24 @@ async def test_hotel_portal_sees_its_invoice_and_the_bill_tag(mocked_db):
     assert invoiced_only["total"] == 1
     not_invoiced = await client_portal.portal_bills(scope=scope, **{**bill_defaults, "invoiced": False})
     assert not_invoiced["total"] == 0
+
+
+async def test_resaving_a_fully_invoiced_set_returns_the_existing_invoice(mocked_db):
+    """A reloaded page generates a new local invoice number; the bills are
+    already on one invoice, so the save must resolve to it instead of 409."""
+    bill = await _seed_bill(mocked_db)
+    first = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-FIRST", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+
+    again = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-SECOND", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+
+    assert again["id"] == first["id"]
+    assert again["invoice_no"] == "INV-FIRST"
+    assert await mocked_db["invoices_collection"].count_documents({}) == 1

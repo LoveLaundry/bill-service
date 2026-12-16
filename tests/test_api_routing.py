@@ -49,6 +49,11 @@ def test_expected_production_paths_resolve_to_their_handlers():
     assert "/notifications/gatepass-pending" in app.openapi()["paths"]
     assert "/today-sheet" in app.openapi()["paths"]
     assert "/today-sheet/commit" in app.openapi()["paths"]
+    # Bills are grouped into invoices; both the staff and hotel routes must
+    # exist in the shipped app, not just in the router module.
+    assert "/invoices" in app.openapi()["paths"]
+    assert "/client-portal/invoices" in app.openapi()["paths"]
+    assert "/client-portal/invoices/{invoice_id}" in app.openapi()["paths"]
     assert (
         "/monthly/{kind}/{client_name}/{year}/{month}/day/{day}/confirm"
         in app.openapi()["paths"]

@@ -171,19 +171,30 @@ async def _create_invoice(
         )
 
     invoice_no = (payload.invoice_no or "").strip()
-    already_invoiced = [str(bill.get("_id")) for bill in bills if bill.get("invoice_id")]
+    already_invoiced = [bill for bill in bills if bill.get("invoice_id")]
     if already_invoiced:
-        # A retry of the same invoice (save then print) is not a conflict.
-        existing = (
-            await invoices_collection.find_one(scoped_query({"invoice_no": invoice_no}, laundry_id))
-            if invoice_no
-            else None
-        )
-        if existing:
-            return _serialize(decrypt_dict(existing, INVOICE_SENSITIVE_FIELDS))
+        # Re-saving after a page reload gets a new local invoice number; if the
+        # whole selection already belongs to one invoice, return that invoice
+        # instead of failing. Mixed selections stay an error.
+        invoice_ids = {str(bill.get("invoice_id")) for bill in already_invoiced}
+        if len(already_invoiced) == len(bills) and len(invoice_ids) == 1:
+            try:
+                existing = await invoices_collection.find_one(
+                    scoped_query({"_id": ObjectId(next(iter(invoice_ids)))}, laundry_id)
+                )
+            except InvalidId:
+                existing = None
+            if existing:
+                return _serialize(decrypt_dict(existing, INVOICE_SENSITIVE_FIELDS))
         raise HTTPException(
             status_code=409,
-            detail=f"Bill(s) already invoiced: {', '.join(already_invoiced)}",
+            detail=(
+                "Bill(s) already invoiced: "
+                + ", ".join(
+                    f"{bill.get('invoice_no') or bill.get('invoice_id')}"
+                    for bill in already_invoiced
+                )
+            ),
         )
 
     if not invoice_no:
