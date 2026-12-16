@@ -785,6 +785,23 @@ async def portal_statement(
     receipts = await _receipt_rows(receipt_docs, scope["laundry_id"])
     paid_total = round(sum(_money(receipt.get("amount")) for receipt in receipts), 2)
 
+    disputes: List[dict] = []
+    async for doc in invoice_disputes_collection.find(
+        _and(query, {"created_at": {"$gte": start_dt, "$lte": end_dt}})
+    ).sort("created_at", 1):
+        disputes.append(
+            {
+                "id": str(doc.get("_id") or ""),
+                "invoice_no": doc.get("invoice_no"),
+                "manual_bill_number": doc.get("manual_bill_number"),
+                "reason": doc.get("reason"),
+                "amount": _money(doc.get("amount")) if doc.get("amount") is not None else None,
+                "status": doc.get("status"),
+                "resolution_note": doc.get("resolution_note"),
+                "created_at": _stamp(doc.get("created_at")),
+            }
+        )
+
     closing = 0.0
     async for bill in bills_collection.find(
         query, {"payment_status": 1, "grand_total": 1, "paid_amount": 1}
@@ -805,6 +822,7 @@ async def portal_statement(
         "closing_balance": closing,
         "invoices": invoices,
         "payments": receipts,
+        "disputes": disputes,
         "currency": "LKR",
     }
 

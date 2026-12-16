@@ -466,3 +466,12 @@ async def test_hotel_statement_balances_invoices_and_receipts(mocked_db):
     assert statement["opening_balance"] == -50.0
     assert [entry["invoice_no"] for entry in statement["invoices"]] == ["INV-STMT"]
     assert [entry["amount"] for entry in statement["payments"]] == [150.0]
+    assert statement["disputes"] == []
+
+    await client_portal.create_invoice_document_dispute(
+        statement["invoices"][0]["id"],
+        client_portal.InvoiceDisputeCreate(reason="Period looks wrong"),
+        scope=scope,
+    )
+    statement = await client_portal.portal_statement(date_from=None, date_to=None, scope=scope)
+    assert [entry["reason"] for entry in statement["disputes"]] == ["Period looks wrong"]
