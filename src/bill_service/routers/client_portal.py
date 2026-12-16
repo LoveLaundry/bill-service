@@ -1155,21 +1155,30 @@ async def portal_notifications(
         notices.sort(key=lambda n: str(n.get("created_at") or ""), reverse=True)
         return {"total": len(notices), "items": notices[:limit]}
 
-    bill_cursor = bills_collection.find(
-        _and(query, {"payment_status": {"$in": list(OUTSTANDING_STATUSES)}}),
-        {"manual_bill_number": 1, "grand_total": 1, "paid_amount": 1,
-         "payment_status": 1, "created_at": 1},
+    # A hotel is billed by invoice, not by individual bill: the notice names
+    # the invoice document and flags one past its term.
+    overdue_before = datetime.now(timezone.utc) - timedelta(days=7)
+    invoice_cursor = invoices_collection.find(
+        _and(
+            query,
+            {"status": {"$ne": "CANCELLED"}, "payment_status": {"$nin": ["PAID", "CANCELLED"]}},
+        ),
+        {"invoice_no": 1, "total_outstanding": 1, "payment_status": 1, "created_at": 1},
     ).sort("created_at", -1).limit(limit)
-    async for doc in bill_cursor:
-        grand = _money(doc.get("grand_total"))
-        paid = _money(doc.get("paid_amount"))
+    async for doc in invoice_cursor:
+        balance = _money(doc.get("total_outstanding"))
+        created = doc.get("created_at")
+        created_at = (
+            created if not isinstance(created, datetime) else created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+        )
+        overdue = isinstance(created_at, datetime) and created_at < overdue_before
         notices.append({
             "type": "invoice_outstanding",
             "ref_id": str(doc.get("_id") or ""),
-            "title": f"Invoice {doc.get('manual_bill_number') or ''} has a balance".strip(),
-            "detail": f"{_money(grand - paid):,.2f} LKR outstanding",
-            "amount": _money(grand - paid),
-            "created_at": _stamp(doc.get("created_at")),
+            "title": f"Invoice {doc.get('invoice_no') or ''} has a balance".strip(),
+            "detail": f"{balance:,.2f} LKR outstanding" + (" · overdue" if overdue else ""),
+            "amount": balance,
+            "created_at": _stamp(created),
         })
 
     gp_cursor = gatepasses_collection.find(

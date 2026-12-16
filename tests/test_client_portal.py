@@ -531,12 +531,28 @@ async def test_invalid_date_filter_is_a_400_not_a_500(mocked_db):
 
 # ── notifications ────────────────────────────────────────────────────────────
 
+async def _seed_invoice(mocked_db, hotel, number, outstanding):
+    await mocked_db["invoices_collection"].insert_one(
+        {
+            "laundry_id": LAUNDRY,
+            "client_name_search": get_search_token(hotel),
+            "invoice_no": number,
+            "status": "ISSUED",
+            "payment_status": "ISSUED" if outstanding else "PAID",
+            "total_amount": outstanding,
+            "total_paid": 0.0,
+            "total_outstanding": outstanding,
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+
+
 async def test_notifications_cover_outstanding_ready_and_transit(mocked_db):
-    await seed_bill(mocked_db, hotel=HOTEL_A, grand=400, paid=0, status="PENDING", number="B-OUT")
+    await _seed_invoice(mocked_db, HOTEL_A, "INV-OUT", 400.0)
     await seed_gate_pass(mocked_db, hotel=HOTEL_A, status="READY_FOR_DELIVERY", number="GP-RDY")
     await seed_delivery(mocked_db, hotel=HOTEL_A, status="OUT_FOR_DELIVERY")
     # Foreign hotel activity must not leak into the feed.
-    await seed_bill(mocked_db, hotel=HOTEL_B, grand=900, status="PENDING", number="B-FOREIGN")
+    await _seed_invoice(mocked_db, HOTEL_B, "INV-FOREIGN", 900.0)
     await seed_delivery(mocked_db, hotel=HOTEL_B, status="OUT_FOR_DELIVERY")
 
     result = await client_portal.portal_notifications(
@@ -549,7 +565,7 @@ async def test_notifications_cover_outstanding_ready_and_transit(mocked_db):
 
 
 async def test_notifications_empty_when_nothing_is_pending(mocked_db):
-    await seed_bill(mocked_db, hotel=HOTEL_A, grand=100, status="PAID", number="B-PAID")
+    await _seed_invoice(mocked_db, HOTEL_A, "INV-PAID", 0.0)
     result = await client_portal.portal_notifications(
         limit=50, scope=resolve_client_scope(client_session())
     )
