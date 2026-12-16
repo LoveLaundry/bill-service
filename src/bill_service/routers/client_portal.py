@@ -302,11 +302,19 @@ async def portal_summary(
         grand = _money(doc.get("grand_total"))
         if status in OUTSTANDING_STATUSES:
             outstanding += grand - _money(doc.get("paid_amount"))
-        created = doc.get("created_at")
-        if isinstance(created, date):
-            created_day = created if type(created) is date else created.date()
-            if start.date() <= created_day < end.date():
-                invoiced_this_month += grand
+
+    # "Invoiced" means invoice documents issued this month, not bills created:
+    # a bill is the charge, an invoice is the statement the hotel receives.
+    invoice_cursor = invoices_collection.find(
+        {
+            **query,
+            "status": {"$ne": "CANCELLED"},
+            "created_at": {"$gte": start, "$lt": end},
+        },
+        {"total_amount": 1},
+    ).limit(_SUM_SCAN_LIMIT)
+    async for invoice in invoice_cursor:
+        invoiced_this_month += _money(invoice.get("total_amount"))
 
     return {
         "hotel": scope["client_name"],

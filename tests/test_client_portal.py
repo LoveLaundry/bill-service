@@ -195,11 +195,24 @@ async def test_summary_counts_only_this_hotel(mocked_db):
     await seed_bill(mocked_db, hotel=HOTEL_B, grand=9999, paid=0, status="PENDING")
     # Same hotel name, different laundry: must not leak in.
     await seed_bill(mocked_db, hotel=HOTEL_A, laundry=OTHER_LAUNDRY, grand=5555, status="PENDING")
+    # "Invoiced this month" counts invoice documents, not the bills above.
+    for hotel_name, amount in ((HOTEL_A, 1200.0), (HOTEL_B, 4444.0)):
+        await mocked_db["invoices_collection"].insert_one(
+            {
+                "laundry_id": LAUNDRY,
+                "client_name_search": get_search_token(hotel_name),
+                "status": "ISSUED",
+                "payment_status": "ISSUED",
+                "total_amount": amount,
+                "created_at": datetime.now(timezone.utc),
+            }
+        )
 
     summary = await client_portal.portal_summary(scope=resolve_client_scope(client_session()))
 
     assert summary["hotel"] == HOTEL_A
     assert summary["outstanding_amount"] == 500.0
+    assert summary["invoiced_this_month"] == 1200.0
     assert summary["totals_truncated"] is False
 
 
