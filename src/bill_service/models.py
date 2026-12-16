@@ -404,6 +404,7 @@ class BillModel(BaseModel):
     # Set when this bill has been grouped into an invoice.
     invoice_id: Optional[str] = None
     invoice_no: Optional[str] = None
+    invoice_payment_status: Optional[str] = None
     invoiced_at: Optional[datetime] = None
     has_open_dispute: Optional[bool] = None
     created_at: datetime

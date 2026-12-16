@@ -39,6 +39,14 @@ def _money(value) -> float:
         return 0.0
 
 
+def _payment_state(total: float, paid: float, outstanding: float) -> str:
+    if paid <= 0.005:
+        return "ISSUED"
+    if outstanding <= 0.005:
+        return "PAID"
+    return "PARTIALLY_PAID"
+
+
 def _serialize(doc: dict) -> dict:
     bill_ids = [str(value) for value in doc.get("bill_ids") or []]
     return {
@@ -178,12 +186,15 @@ async def refresh_invoice_totals(
             )
 
     total, paid, outstanding = round(total, 2), round(paid, 2), round(outstanding, 2)
-    if paid <= 0.005:
-        payment_status = "ISSUED"
-    elif outstanding <= 0.005:
-        payment_status = "PAID"
-    else:
-        payment_status = "PARTIALLY_PAID"
+    payment_status = _payment_state(total, paid, outstanding)
+
+    # The bills carry the invoice's money state so their lists can tag it
+    # without reading the invoice collection.
+    if bill_oids:
+        await bills_collection.update_many(
+            {"_id": {"$in": bill_oids}, "invoice_id": str(oid)},
+            {"$set": {"invoice_payment_status": payment_status}},
+        )
 
     await invoices_collection.update_one(
         {"_id": oid},
@@ -457,6 +468,7 @@ async def _create_invoice(
         if bill.get("hotel_id")
     }
 
+    payment_status = _payment_state(total_amount, total_paid, total_outstanding)
     doc = {
         "laundry_id": laundry_id,
         "client_name": client_name,
@@ -468,7 +480,7 @@ async def _create_invoice(
         "total_paid": total_paid,
         "total_outstanding": total_outstanding,
         "status": "ISSUED",
-        "payment_status": "PARTIALLY_PAID" if total_paid > 0 and total_outstanding > 0 else "PAID" if total_paid > 0 else "ISSUED",
+        "payment_status": payment_status,
         "date_from": payload.date_from,
         "date_to": payload.date_to,
         "notes": payload.notes,
@@ -485,6 +497,7 @@ async def _create_invoice(
             "$set": {
                 "invoice_id": invoice_id,
                 "invoice_no": invoice_no,
+                "invoice_payment_status": payment_status,
                 "invoiced_at": now,
             }
         },
@@ -525,7 +538,7 @@ async def cancel_invoice(
     )
     await bills_collection.update_many(
         scoped_query({"invoice_id": invoice_id}, laundry_id),
-        {"$unset": {"invoice_id": "", "invoice_no": "", "invoiced_at": ""}},
+        {"$unset": {"invoice_id": "", "invoice_no": "", "invoice_payment_status": "", "invoiced_at": ""}},
     )
     await log_audit(
         current_user.get("auth_id", "system"),

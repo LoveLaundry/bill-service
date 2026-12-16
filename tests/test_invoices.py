@@ -205,12 +205,16 @@ async def test_bill_payment_updates_the_invoice_automatically(mocked_db):
     assert invoice["total_paid"] == 400.0
     assert invoice["total_outstanding"] == 600.0
     assert invoice["payment_status"] == "PARTIALLY_PAID"
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
+    assert stored["invoice_payment_status"] == "PARTIALLY_PAID"
 
     await pay(600.0)
     invoice = await invoices_router.refresh_invoice_totals(created["id"])
     assert invoice["total_paid"] == 1000.0
     assert invoice["total_outstanding"] == 0.0
     assert invoice["payment_status"] == "PAID"
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
+    assert stored["invoice_payment_status"] == "PAID"
 
 
 async def test_invoice_payment_marks_its_bills(mocked_db):

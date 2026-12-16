@@ -552,6 +552,7 @@ async def portal_bills(
                 "payment_status": decrypted.get("payment_status"),
                 "invoice_id": str(decrypted.get("invoice_id") or "") or None,
                 "invoice_no": decrypted.get("invoice_no"),
+                "invoice_payment_status": decrypted.get("invoice_payment_status"),
                 "invoiced_at": _stamp(decrypted.get("invoiced_at")),
                 "has_open_dispute": bool(decrypted.get("has_open_dispute")),
             }
@@ -627,6 +628,7 @@ async def portal_bill_detail(
         "payments": payments,
         "invoice_id": str(decrypted.get("invoice_id") or "") or None,
         "invoice_no": decrypted.get("invoice_no"),
+        "invoice_payment_status": decrypted.get("invoice_payment_status"),
         "invoiced_at": _stamp(decrypted.get("invoiced_at")),
         "has_open_dispute": bool(decrypted.get("has_open_dispute")),
     }
