@@ -16,6 +16,7 @@ is authoritative over a legacy ``hotel_id`` stored on the quotation itself.
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Iterable
 
 from bson import ObjectId
@@ -25,7 +26,24 @@ from ..database.connection_manager import get_client
 from ..tenancy import scoped_query
 
 ACTIVE = "ACTIVE"
-DB_NAMES = ("quotations_db", "quotations", "laundry_db")
+
+
+def quotation_db_names() -> tuple[str, ...]:
+    """Database names to search, deployment-configured ones first.
+
+    Quotation-service's main database name is configurable
+    (MONGODB_MAIN_DB / MONGODB_DB_NAME), so a hardcoded list alone can hide a
+    quotation that exists and is linked.
+    """
+    names = ["quotations_db", "quotations", "laundry_db"]
+    for env in ("MONGODB_MAIN_DB", "MONGODB_DB_NAME", "DB_MAIN_NAME", "MONGO_DB_NAME"):
+        value = (os.getenv(env) or "").strip()
+        if value and value not in names:
+            names.insert(0, value)
+    return tuple(names)
+
+
+DB_NAMES = quotation_db_names()
 LINKS_COLLECTION = "quotation_hotel_links"
 QUOTATIONS_COLLECTION = "quotations"
 

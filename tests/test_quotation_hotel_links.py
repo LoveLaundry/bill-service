@@ -288,3 +288,62 @@ async def test_gate_pass_hotel_filter_keeps_a_legacy_name_match(mocked_db, monke
     )
 
     assert [item["gate_pass_number"] for item in results] == ["GP-LEGACY"]
+
+
+async def test_bill_accepts_hotel_name_mismatch_when_registry_id_matches(mocked_db, monkeypatch):
+    quotation_id = str(ObjectId())
+    monkeypatch.setattr(
+        bills_router,
+        "get_quotation_prices",
+        AsyncMock(return_value=({"Sheet": {"price": 250.0, "category": None}}, "1.2.3 Vila")),
+    )
+    monkeypatch.setattr(
+        quotation_links,
+        "active_hotel_id_for_quotation",
+        AsyncMock(return_value="hotel-1"),
+    )
+
+    created = await bills_router.create_bill(
+        BillCreate(
+            quotation_id=quotation_id,
+            client_name="Villa 1.2.3",
+            hotel_id="hotel-1",
+            items=[BillItemIn(item_name="Sheet", unit_price=999.0, quantity=2)],
+        ),
+        _user(),
+        request=SimpleNamespace(headers={}),
+    )
+
+    assert created["items"][0]["unit_price"] == 250.0
+
+
+async def test_bill_rejects_hotel_name_when_registry_ids_differ(mocked_db, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+
+    quotation_id = str(ObjectId())
+    monkeypatch.setattr(
+        bills_router,
+        "get_quotation_prices",
+        AsyncMock(return_value=({"Sheet": {"price": 250.0, "category": None}}, "1.2.3 Vila")),
+    )
+    monkeypatch.setattr(
+        quotation_links,
+        "active_hotel_id_for_quotation",
+        AsyncMock(return_value="hotel-2"),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await bills_router.create_bill(
+            BillCreate(
+                quotation_id=quotation_id,
+                client_name="Villa 1.2.3",
+                hotel_id="hotel-1",
+                items=[BillItemIn(item_name="Sheet", unit_price=999.0, quantity=2)],
+            ),
+            _user(),
+            request=SimpleNamespace(headers={}),
+        )
+
+    assert raised.value.status_code == 400
+    assert "Hotel mismatch" in raised.value.detail

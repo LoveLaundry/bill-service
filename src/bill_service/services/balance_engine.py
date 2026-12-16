@@ -39,6 +39,7 @@ would be duplicated between passes.
 The engine is pure (no database access). Callers pass decrypted documents.
 """
 import math
+import re
 from typing import Dict, Iterable, List, Optional, Set
 
 
@@ -92,6 +93,27 @@ def same_client(a: Optional[str], b: Optional[str]) -> bool:
     """True when two client-name spellings denote the same hotel/client."""
     na, nb = normalize_client(a), normalize_client(b)
     return bool(na) and na == nb
+
+
+_CLIENT_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+def client_tokens(name: Optional[str]) -> tuple[str, ...]:
+    return tuple(sorted(t for t in _CLIENT_TOKEN_SPLIT.split(normalize_client(name)) if t))
+
+
+def same_client_loose(a: Optional[str], b: Optional[str]) -> bool:
+    """Order-insensitive client identity: 'Villa 1.2.3' == '1.2.3 Vila'.
+
+    A display-name heuristic for when no registry hotel id is available on
+    both sides - never a tenancy boundary on its own.
+    """
+    if same_client(a, b):
+        return True
+    na, nb = normalize_client(a), normalize_client(b)
+    if not na or not nb:
+        return False
+    return client_tokens(na) == client_tokens(nb)
 
 
 def source_gate_pass_id(item: dict, delivery: dict) -> str:

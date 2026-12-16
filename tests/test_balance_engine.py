@@ -384,3 +384,14 @@ def test_detect_issues_bill_exceeds_received():
     issues = {i["code"] for i in be.detect_reconciliation_issues(bal, "RECEIVED", False, {"Duvet Cover": 45})}
     assert "SHORT_RECEIVED" in issues
     assert "BILL_EXCEEDS_RECEIVED" in issues
+
+def test_same_client_loose_tolerates_word_order_only():
+    assert be.same_client("Villa 1.2.3", "1.2.3 Villa") is False
+    assert be.same_client_loose("Villa 1.2.3", "1.2.3 Villa") is True
+    # A typo ("Vila") is beyond name heuristics; the registry hotel id resolves it.
+    assert be.same_client_loose("1.2.3 Vila", "Villa 1.2.3") is False
+    assert be.same_client_loose("  GRAND   Hotel ", "grand hotel") is True
+    # Different hotels must never collapse together.
+    assert be.same_client_loose("Villa 1.2.3", "Villa 1.2.4") is False
+    assert be.same_client_loose("Grand Hotel", "Grand Hotel Colombo") is False
+    assert be.same_client_loose("", "Villa 1.2.3") is False

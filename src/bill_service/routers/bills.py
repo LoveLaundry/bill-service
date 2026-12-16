@@ -79,14 +79,29 @@ async def create_bill(
     # ── Hotel separation: a bill can only ever be priced and issued for ONE
     # hotel. Refuse to mix, and refuse to price hotel A's laundry with hotel
     # B's contract.
+    #
+    # Registry ids are authoritative when both sides have one; the name checks
+    # are a fallback for legacy documents. Names are compared order-insensitively
+    # after the strict pass, because one hotel is often typed "Villa 1.2.3" in
+    # one place and "1.2.3 Vila" in another.
+    payload_hotel_id = str(payload.hotel_id).strip().lower() if payload.hotel_id else None
+    gate_pass_hotel_id = (
+        str(gp_dec.get("hotel_id") or "").strip().lower() or None if gp_dec else None
+    )
+    bill_hotel_id_for_check = payload_hotel_id or gate_pass_hotel_id
+
     if gp_dec is not None and not be.same_client(payload.client_name, gp_dec.get("client_name")):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Hotel mismatch: the bill is for '{payload.client_name}' but gate pass "
-                f"{gp_dec.get('gate_pass_number')} belongs to '{gp_dec.get('client_name')}'."
-            ),
+        same_registry = bool(
+            payload_hotel_id and gate_pass_hotel_id and payload_hotel_id == gate_pass_hotel_id
         )
+        if not same_registry and not be.same_client_loose(payload.client_name, gp_dec.get("client_name")):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Hotel mismatch: the bill is for '{payload.client_name}' but gate pass "
+                    f"{gp_dec.get('gate_pass_number')} belongs to '{gp_dec.get('client_name')}'."
+                ),
+            )
 
     gp_quotation_id = payload.quotation_id or (
         gp_dec.get("quotation_id") if gp_doc else None
@@ -94,24 +109,37 @@ async def create_bill(
     # Resolve hotel identity from the same side-car link the platform tree uses.
     # When a quotation is present its link is authoritative, so an explicit
     # unlink hides an older stamped hotel id instead of resurrecting it.
+    quotation_hotel_id = None
     if gp_quotation_id:
-        bill_hotel_id = await quotation_links.active_hotel_id_for_quotation(
+        quotation_hotel_id = await quotation_links.active_hotel_id_for_quotation(
             gp_quotation_id, laundry_id
         )
-    else:
-        bill_hotel_id = None
+    bill_hotel_id = quotation_hotel_id
     if not bill_hotel_id:
         candidate = payload.hotel_id or (gp_dec.get("hotel_id") if gp_dec else None)
         bill_hotel_id = (str(candidate).strip().lower() or None) if candidate else None
     price_map, quotation_client = await get_quotation_prices(gp_quotation_id, laundry_id) if gp_quotation_id else ({}, None)
     if quotation_client and not be.same_client(payload.client_name, quotation_client):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Hotel mismatch: quotation {gp_quotation_id} is the price list for "
-                f"'{quotation_client}', not '{payload.client_name}'."
-            ),
+        linked_same_hotel = bool(
+            quotation_hotel_id
+            and bill_hotel_id_for_check
+            and quotation_hotel_id == bill_hotel_id_for_check
         )
+        linked_different_hotel = bool(
+            quotation_hotel_id
+            and bill_hotel_id_for_check
+            and quotation_hotel_id != bill_hotel_id_for_check
+        )
+        if not linked_same_hotel and (
+            linked_different_hotel or not be.same_client_loose(payload.client_name, quotation_client)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Hotel mismatch: quotation {gp_quotation_id} is the price list for "
+                    f"'{quotation_client}', not '{payload.client_name}'."
+                ),
+            )
 
     # 2. Prevent Double Billing & Auto populate or validate quantities
     bill_items_to_save = []

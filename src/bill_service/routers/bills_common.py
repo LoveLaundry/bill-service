@@ -4,7 +4,6 @@ Split from `bills.py`; feature modules import from here and
 `bills.py` re-exports attributes via ``__getattr__``.
 """
 import logging
-import os
 import re
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import bills_collection, deliveries_collection, gatepasses_collection
@@ -171,18 +170,8 @@ def lookup_quotation_price(price_map: Dict[str, dict], name: str) -> Optional[di
 
 
 def _quotation_db_names() -> List[str]:
-    """Database names to search for quotations, configured ones first.
-
-    The quotation service's main database name is deployment-configurable
-    (MONGODB_MAIN_DB / MONGODB_DB_NAME), so hardcoding three historical names
-    is how a linked quotation can exist and still be invisible to billing.
-    """
-    names = ["quotations_db", "quotations", "laundry_db"]
-    for env in ("MONGODB_MAIN_DB", "MONGODB_DB_NAME", "DB_MAIN_NAME", "MONGO_DB_NAME"):
-        value = (os.getenv(env) or "").strip()
-        if value and value not in names:
-            names.insert(0, value)
-    return names
+    """Database names to search for quotations, configured ones first."""
+    return list(quotation_links.quotation_db_names())
 
 
 async def find_quotation_document(quotation_id: str, laundry_id: str) -> Optional[dict]:
