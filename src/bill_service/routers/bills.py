@@ -88,7 +88,6 @@ async def create_bill(
     gate_pass_hotel_id = (
         str(gp_dec.get("hotel_id") or "").strip().lower() or None if gp_dec else None
     )
-    bill_hotel_id_for_check = payload_hotel_id or gate_pass_hotel_id
 
     if gp_dec is not None and not be.same_client(payload.client_name, gp_dec.get("client_name")):
         same_registry = bool(
@@ -120,29 +119,28 @@ async def create_bill(
         bill_hotel_id = (str(candidate).strip().lower() or None) if candidate else None
     price_map, quotation_client = await get_quotation_prices(gp_quotation_id, laundry_id) if gp_quotation_id else ({}, None)
     if quotation_client and not be.same_client(payload.client_name, quotation_client):
-        linked_same_hotel = bool(
-            quotation_hotel_id
-            and bill_hotel_id_for_check
-            and quotation_hotel_id == bill_hotel_id_for_check
-        )
-        linked_different_hotel = bool(
-            quotation_hotel_id
-            and bill_hotel_id_for_check
-            and quotation_hotel_id != bill_hotel_id_for_check
-        )
-        # The quotation's registry link is the authority the user sees in the
-        # platform tree: with no other hotel id to contradict it, accept.
-        quotation_is_authoritative = bool(quotation_hotel_id and not bill_hotel_id_for_check)
-        if not linked_same_hotel and not quotation_is_authoritative and (
-            linked_different_hotel or not be.same_client_loose(payload.client_name, quotation_client)
-        ):
+        # The side-car link is the authority the platform tree shows. When it
+        # exists, only an explicit conflicting selection in THIS request may
+        # reject it - a stale gate-pass hotel id must not override the link.
+        if quotation_hotel_id:
+            conflict = bool(payload_hotel_id and payload_hotel_id != quotation_hotel_id)
+        else:
+            conflict = not be.same_client_loose(payload.client_name, quotation_client)
+        if conflict:
             raise HTTPException(
                 status_code=400,
                 detail=(
                     f"Hotel mismatch: quotation {gp_quotation_id} is the price list for "
-                    f"'{quotation_client}', not '{payload.client_name}'."
+                    f"'{quotation_client}' (hotel {quotation_hotel_id or 'unknown'}), not "
+                    f"'{payload.client_name}' (hotel {payload_hotel_id or gate_pass_hotel_id or 'unknown'})."
                 ),
             )
+        mismatch_note = (
+            f"Accepted hotel name mismatch for quotation {gp_quotation_id}: "
+            f"quotation '{quotation_client}' ({quotation_hotel_id}) vs bill "
+            f"'{payload.client_name}' ({payload_hotel_id or gate_pass_hotel_id or 'no hotel id'})"
+        )
+        logger.warning(mismatch_note)
 
     # 2. Prevent Double Billing & Auto populate or validate quantities
     bill_items_to_save = []

@@ -219,11 +219,21 @@ async def find_quotation_document(quotation_id: str, laundry_id: str) -> Optiona
     except Exception as exc:
         logger.warning("Could not enumerate databases for quotation %s: %s", quotation_id, exc)
 
+    available: List[str] = []
+    try:
+        available = [
+            name
+            for name in await motor_client.list_database_names()
+            if name not in {"admin", "local", "config"}
+        ]
+    except Exception:
+        available = []
     logger.warning(
-        "Quotation %s not found for laundry %s (tried %s)",
+        "Quotation %s not found for laundry %s (tried %s; cluster databases: %s)",
         quotation_id,
         laundry_id,
         ", ".join(tried),
+        ", ".join(available) or "unavailable",
     )
     return None
 
