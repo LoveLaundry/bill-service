@@ -193,13 +193,42 @@ async def refresh_invoice_totals(
 async def pay_invoice(
     invoice_id: str,
     payload: InvoicePaymentCreate,
+    request: Request,
     current_user: dict = Depends(require_capability("payment:write")),
 ):
     """Apply one payment to an invoice by paying its bills, oldest first.
 
     The bills are the ledger, so an invoice payment is not a separate number:
     it is a set of per-bill payments that the invoice then re-derives from.
+    A retried request with the same idempotency key returns the invoice
+    instead of paying it twice.
     """
+    laundry_id = resolve_laundry_id(current_user)
+    auth_id = current_user.get("auth_id", "system")
+    owns_key, replay = await idempotency.begin(
+        request, auth_id, laundry_id, "invoice-payment", invoices_collection
+    )
+    if replay is not None:
+        return _serialize(decrypt_dict(replay, INVOICE_SENSITIVE_FIELDS))
+
+    try:
+        result = await _apply_invoice_payment(invoice_id, payload, current_user)
+    except Exception:
+        if owns_key:
+            await idempotency.clear(request, auth_id, laundry_id, "invoice-payment")
+        raise
+    if owns_key:
+        await idempotency.record_created(
+            request, auth_id, "invoice-payment", invoice_id, laundry_id
+        )
+    return result
+
+
+async def _apply_invoice_payment(
+    invoice_id: str,
+    payload: InvoicePaymentCreate,
+    current_user: dict,
+) -> dict:
     from types import SimpleNamespace
 
     from .bills_payments import create_payment

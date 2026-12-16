@@ -227,6 +227,7 @@ async def test_invoice_payment_marks_its_bills(mocked_db):
     partial = await invoices_router.pay_invoice(
         created["id"],
         InvoicePaymentCreate(amount=250.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+        SimpleNamespace(headers={}),
         _user(),
     )
     assert partial["total_paid"] == 250.0
@@ -238,6 +239,7 @@ async def test_invoice_payment_marks_its_bills(mocked_db):
     settled = await invoices_router.pay_invoice(
         created["id"],
         InvoicePaymentCreate(amount=750.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+        SimpleNamespace(headers={}),
         _user(),
     )
     assert settled["total_paid"] == 1000.0
@@ -249,6 +251,7 @@ async def test_invoice_payment_marks_its_bills(mocked_db):
         await invoices_router.pay_invoice(
             created["id"],
             InvoicePaymentCreate(amount=10.0, payment_method="CASH", payment_date=datetime.now(timezone.utc)),
+            SimpleNamespace(headers={}),
             _user(),
         )
 
@@ -275,3 +278,29 @@ async def test_same_local_number_for_other_bills_is_renumbered(mocked_db):
     assert await mocked_db["invoices_collection"].count_documents({}) == 2
     stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill_b)})
     assert stored["invoice_no"] == second["invoice_no"]
+
+
+async def test_invoice_payment_retry_with_the_same_key_pays_once(mocked_db):
+    """A timed-out request retried with the same idempotency key must not
+    record the payment twice."""
+    from bill_service.models import InvoicePaymentCreate
+
+    bill = await _seed_bill(mocked_db, grand=1000.0, paid=0.0)
+    created = await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-IDEM", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+    request = SimpleNamespace(
+        headers={"X-Idempotency-Key": "pay-once"},
+        url=SimpleNamespace(path=f"/invoices/{created['id']}/payments"),
+    )
+    payload = InvoicePaymentCreate(amount=200.0, payment_method="CASH", payment_date=datetime.now(timezone.utc))
+
+    first = await invoices_router.pay_invoice(created["id"], payload, request, _user())
+    second = await invoices_router.pay_invoice(created["id"], payload, request, _user())
+
+    assert first["total_paid"] == 200.0
+    assert second["total_paid"] == 200.0
+    stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
+    assert stored["paid_amount"] == 200.0
