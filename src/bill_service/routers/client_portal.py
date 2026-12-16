@@ -316,6 +316,19 @@ async def portal_summary(
     async for invoice in invoice_cursor:
         invoiced_this_month += _money(invoice.get("total_amount"))
 
+    # Money actually received this month (reversed receipts do not count).
+    payments_this_month = 0.0
+    receipt_cursor = payments_collection.find(
+        {
+            **query,
+            "payment_date": {"$gte": start, "$lt": end},
+            "reversed_at": {"$exists": False},
+        },
+        {"amount": 1},
+    ).limit(_SUM_SCAN_LIMIT)
+    async for receipt in receipt_cursor:
+        payments_this_month += _money(receipt.get("amount"))
+
     return {
         "hotel": scope["client_name"],
         "laundry_id": scope["laundry_id"],
@@ -323,6 +336,7 @@ async def portal_summary(
         "deliveries_this_month": deliveries_this_month,
         "outstanding_amount": _money(outstanding),
         "invoiced_this_month": _money(invoiced_this_month),
+        "payments_this_month": _money(payments_this_month),
         "currency": "LKR",
         # Honest about truncation instead of presenting a wrong total as exact.
         "totals_scanned": scanned,

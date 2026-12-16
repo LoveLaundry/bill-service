@@ -208,11 +208,27 @@ async def test_summary_counts_only_this_hotel(mocked_db):
             }
         )
 
+    for entry in (
+        {"hotel": HOTEL_A, "amount": 150.0},
+        {"hotel": HOTEL_B, "amount": 999.0},
+        {"hotel": HOTEL_A, "amount": 700.0, "reversed_at": datetime.now(timezone.utc)},
+    ):
+        receipt = {
+            "laundry_id": LAUNDRY,
+            "client_name_search": get_search_token(entry["hotel"]),
+            "amount": entry["amount"],
+            "payment_date": datetime.now(timezone.utc),
+        }
+        if "reversed_at" in entry:
+            receipt["reversed_at"] = entry["reversed_at"]
+        await mocked_db["payments_collection"].insert_one(receipt)
+
     summary = await client_portal.portal_summary(scope=resolve_client_scope(client_session()))
 
     assert summary["hotel"] == HOTEL_A
     assert summary["outstanding_amount"] == 500.0
     assert summary["invoiced_this_month"] == 1200.0
+    assert summary["payments_this_month"] == 150.0
     assert summary["totals_truncated"] is False
 
 
