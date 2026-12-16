@@ -74,33 +74,18 @@ async def _find_gate_pass(gp_id: str) -> Optional[dict]:
 
 async def _find_quotation(quotation_id: Optional[str], laundry_id: str) -> Optional[dict]:
     """Read a quotation from the MAIN cluster (mirrors bills.py)."""
-    from ..database.connection_manager import get_client
+    from .bills_common import find_quotation_document
 
     if not quotation_id:
         return None
-    try:
-        q_oid = ObjectId(quotation_id)
-    except Exception:
+    doc = await find_quotation_document(quotation_id, laundry_id)
+    if not doc:
         return None
-    motor_client = get_client("MAIN")
-    for db_name in ("quotations_db", "quotations", "laundry_db"):
-        try:
-            coll = motor_client[db_name]["quotations"]
-            qu = await coll.find_one(scoped_query({"_id": q_oid}, laundry_id))
-            if qu:
-                return decrypt_dict(qu, QUOTATION_SENSITIVE_FIELDS)
-        except Exception as exc:
-            # Never silent: a decrypt/read failure here is exactly what makes
-            # every price in the monthly grid disappear.
-            log.warning(
-                "monthly: could not read quotation %s from %s: %s",
-                quotation_id,
-                db_name,
-                exc,
-            )
-            continue
-    log.debug("monthly: quotation %s not found for laundry %s", quotation_id, laundry_id)
-    return None
+    try:
+        return decrypt_dict(doc, QUOTATION_SENSITIVE_FIELDS)
+    except Exception as exc:
+        log.warning("monthly: could not decrypt quotation %s: %s", quotation_id, exc)
+        return None
 
 
 def _item_key(name: str, spec: Optional[str]) -> str:

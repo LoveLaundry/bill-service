@@ -4,6 +4,7 @@ Split from `bills.py`; feature modules import from here and
 `bills.py` re-exports attributes via ``__getattr__``.
 """
 import logging
+import os
 import re
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import bills_collection, deliveries_collection, gatepasses_collection
@@ -169,6 +170,75 @@ def lookup_quotation_price(price_map: Dict[str, dict], name: str) -> Optional[di
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _quotation_db_names() -> List[str]:
+    """Database names to search for quotations, configured ones first.
+
+    The quotation service's main database name is deployment-configurable
+    (MONGODB_MAIN_DB / MONGODB_DB_NAME), so hardcoding three historical names
+    is how a linked quotation can exist and still be invisible to billing.
+    """
+    names = ["quotations_db", "quotations", "laundry_db"]
+    for env in ("MONGODB_MAIN_DB", "MONGODB_DB_NAME", "DB_MAIN_NAME", "MONGO_DB_NAME"):
+        value = (os.getenv(env) or "").strip()
+        if value and value not in names:
+            names.insert(0, value)
+    return names
+
+
+async def find_quotation_document(quotation_id: str, laundry_id: str) -> Optional[dict]:
+    """Locate a quotation on the MAIN cluster, still encrypted.
+
+    Known/default database names are tried first; a tenant-scoped scan of the
+    cluster is the last resort so a deployment with a custom database name
+    still prices correctly. Every miss is logged with the names that were
+    tried instead of silently returning no prices.
+    """
+    from ..database.connection_manager import get_client
+
+    try:
+        q_oid = ObjectId(quotation_id)
+    except Exception:
+        return None
+
+    motor_client = get_client("MAIN")
+    tried: List[str] = []
+    for db_name in _quotation_db_names():
+        tried.append(db_name)
+        try:
+            doc = await motor_client[db_name]["quotations"].find_one(
+                scoped_query({"_id": q_oid}, laundry_id)
+            )
+            if doc:
+                return doc
+        except Exception as exc:
+            logger.warning("Could not read quotation %s from %s: %s", quotation_id, db_name, exc)
+
+    try:
+        for db_name in await motor_client.list_database_names():
+            if db_name in tried or db_name in {"admin", "local", "config"}:
+                continue
+            doc = await motor_client[db_name]["quotations"].find_one(
+                scoped_query({"_id": q_oid}, laundry_id)
+            )
+            if doc:
+                logger.warning(
+                    "Quotation %s lives in database %s, which is not in the configured names.",
+                    quotation_id,
+                    db_name,
+                )
+                return doc
+    except Exception as exc:
+        logger.warning("Could not enumerate databases for quotation %s: %s", quotation_id, exc)
+
+    logger.warning(
+        "Quotation %s not found for laundry %s (tried %s)",
+        quotation_id,
+        laundry_id,
+        ", ".join(tried),
+    )
+    return None
+
+
 async def get_quotation_prices(quotation_id: str, laundry_id: str) -> tuple:
     """Fetch quotation pricing (the agreed price list) for a client.
 
@@ -183,13 +253,10 @@ async def get_quotation_prices(quotation_id: str, laundry_id: str) -> tuple:
     """
     import logging
 
-    from ..database.connection_manager import get_client
-
     log = logging.getLogger("bill_service")
-    motor_client = get_client("MAIN")
 
     try:
-        q_oid = ObjectId(quotation_id)
+        ObjectId(quotation_id)
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -197,16 +264,7 @@ async def get_quotation_prices(quotation_id: str, laundry_id: str) -> tuple:
         )
 
     # Search known quotation DB names (mirrors quotation-service config defaults)
-    db_names = ["quotations_db", "quotations", "laundry_db"]
-    quotation_doc = None
-    for db_name in db_names:
-        try:
-            coll = motor_client[db_name]["quotations"]
-            quotation_doc = await coll.find_one(scoped_query({"_id": q_oid}, laundry_id))
-            if quotation_doc:
-                break
-        except Exception:
-            continue
+    quotation_doc = await find_quotation_document(quotation_id, laundry_id)
 
     if not quotation_doc:
         # Return empty price map — prices will fall back to manual item prices
