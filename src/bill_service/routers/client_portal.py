@@ -635,6 +635,45 @@ async def portal_bill_detail(
 
 
 # ── Payments ─────────────────────────────────────────────────────────────────
+async def _receipt_rows(receipts: List[dict], laundry_id: str) -> List[dict]:
+    """Receipt rows enriched with the bill and invoice they settled."""
+    bill_ids = {str(receipt.get("bill_id")) for receipt in receipts if receipt.get("bill_id")}
+    bill_meta: Dict[str, dict] = {}
+    oids = []
+    for raw in bill_ids:
+        try:
+            oids.append(ObjectId(raw))
+        except Exception:
+            continue
+    if oids:
+        async for bill in bills_collection.find(
+            scoped_query({"_id": {"$in": oids}}, laundry_id),
+            {"manual_bill_number": 1, "invoice_no": 1},
+        ):
+            bill_meta[str(bill["_id"])] = {
+                "manual_bill_number": bill.get("manual_bill_number"),
+                "invoice_no": bill.get("invoice_no"),
+            }
+    items = []
+    for receipt in receipts:
+        meta = bill_meta.get(str(receipt.get("bill_id")), {})
+        items.append(
+            {
+                "id": str(receipt.get("_id") or ""),
+                "bill_id": str(receipt.get("bill_id") or ""),
+                "bill_number": meta.get("manual_bill_number"),
+                "invoice_no": meta.get("invoice_no"),
+                "amount": _money(receipt.get("amount")),
+                "payment_date": _stamp(receipt.get("payment_date")),
+                "payment_method": receipt.get("payment_method"),
+                "reference": receipt.get("reference"),
+                "status": receipt.get("status"),
+                "reversed_at": _stamp(receipt.get("reversed_at")),
+            }
+        )
+    return items
+
+
 @router.get("/payments")
 async def portal_payments(
     q: str | None = Query(None, max_length=120),
@@ -664,47 +703,110 @@ async def portal_payments(
     )
 
     total = await payments_collection.count_documents(query)
-    cursor = payments_collection.find(query).sort("payment_date", -1).skip(skip).limit(limit)
     receipts: List[dict] = []
-    async for pay in cursor:
+    async for pay in payments_collection.find(query).sort("payment_date", -1).skip(skip).limit(limit):
         receipts.append(decrypt_dict(pay, PAYMENT_SENSITIVE))
+    return {
+        "total": total,
+        "skip": skip,
+        "limit": limit,
+        "items": await _receipt_rows(receipts, scope["laundry_id"]),
+    }
 
-    bill_ids = {str(receipt.get("bill_id")) for receipt in receipts if receipt.get("bill_id")}
-    bill_meta: Dict[str, dict] = {}
-    oids = []
-    for raw in bill_ids:
-        try:
-            oids.append(ObjectId(raw))
-        except Exception:
-            continue
-    if oids:
-        async for bill in bills_collection.find(
-            scoped_query({"_id": {"$in": oids}}, scope["laundry_id"]),
-            {"manual_bill_number": 1, "invoice_no": 1},
-        ):
-            bill_meta[str(bill["_id"])] = {
-                "manual_bill_number": bill.get("manual_bill_number"),
-                "invoice_no": bill.get("invoice_no"),
-            }
 
-    items = []
-    for receipt in receipts:
-        meta = bill_meta.get(str(receipt.get("bill_id")), {})
-        items.append(
+def _statement_window(date_from: Optional[str], date_to: Optional[str]) -> tuple:
+    """Resolve the period, defaulting to the current month to date."""
+    if not isinstance(date_from, str):
+        date_from = None
+    if not isinstance(date_to, str):
+        date_to = None
+    try:
+        start = parse_day(date_from.strip()) if date_from else None
+        end = parse_day(date_to.strip()) if date_to else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date: expected YYYY-MM-DD")
+    current = business_today()
+    start = start or current.replace(day=1)
+    end = end or current
+    if end < start:
+        raise HTTPException(status_code=400, detail="The end date is before the start date")
+    return day_start(start), day_end(end), start, end
+
+
+@router.get("/statement")
+async def portal_statement(
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    scope: Dict[str, str] = Security(resolve_hotel_scope),
+) -> dict:
+    """Period statement for one hotel.
+
+    Lists the invoices issued and the receipts recorded in the window. The
+    closing balance is the hotel's live outstanding balance, so the opening
+    balance is derived from it (opening + invoiced - paid = closing) rather
+    than replayed from years of history.
+    """
+    query = await _client_query(scope)
+    start_dt, end_dt, start, end = _statement_window(date_from, date_to)
+
+    invoices: List[dict] = []
+    invoiced_total = 0.0
+    invoice_cursor = invoices_collection.find(
+        _and(
+            query,
+            {"status": {"$ne": "CANCELLED"}, "created_at": {"$gte": start_dt, "$lte": end_dt}},
+        )
+    ).sort("created_at", 1)
+    async for doc in invoice_cursor:
+        clean = decrypt_dict(doc, INVOICE_SENSITIVE)
+        amount = _money(clean.get("total_amount"))
+        invoiced_total += amount
+        invoices.append(
             {
-                "id": str(receipt.get("_id") or ""),
-                "bill_id": str(receipt.get("bill_id") or ""),
-                "bill_number": meta.get("manual_bill_number"),
-                "invoice_no": meta.get("invoice_no"),
-                "amount": _money(receipt.get("amount")),
-                "payment_date": _stamp(receipt.get("payment_date")),
-                "payment_method": receipt.get("payment_method"),
-                "reference": receipt.get("reference"),
-                "status": receipt.get("status"),
-                "reversed_at": _stamp(receipt.get("reversed_at")),
+                "id": str(clean.get("_id") or ""),
+                "invoice_no": clean.get("invoice_no"),
+                "created_at": _stamp(clean.get("created_at")),
+                "total_amount": amount,
+                "total_paid": _money(clean.get("total_paid")),
+                "total_outstanding": _money(clean.get("total_outstanding")),
+                "payment_status": clean.get("payment_status") or "ISSUED",
+                "status": clean.get("status") or "ISSUED",
             }
         )
-    return {"total": total, "skip": skip, "limit": limit, "items": items}
+
+    receipt_docs: List[dict] = []
+    async for pay in payments_collection.find(
+        _and(
+            query,
+            {"payment_date": {"$gte": start_dt, "$lte": end_dt}, "reversed_at": {"$exists": False}},
+        )
+    ).sort("payment_date", 1):
+        receipt_docs.append(decrypt_dict(pay, PAYMENT_SENSITIVE))
+    receipts = await _receipt_rows(receipt_docs, scope["laundry_id"])
+    paid_total = round(sum(_money(receipt.get("amount")) for receipt in receipts), 2)
+
+    closing = 0.0
+    async for bill in bills_collection.find(
+        query, {"payment_status": 1, "grand_total": 1, "paid_amount": 1}
+    ):
+        status = str(bill.get("payment_status") or "").upper()
+        if status == "CANCELLED" or status not in OUTSTANDING_STATUSES:
+            continue
+        closing += _money(bill.get("grand_total")) - _money(bill.get("paid_amount"))
+    closing = round(closing, 2)
+
+    return {
+        "client_name": scope["client_name"],
+        "date_from": start.isoformat(),
+        "date_to": end.isoformat(),
+        "opening_balance": round(closing - invoiced_total + paid_total, 2),
+        "invoiced_total": round(invoiced_total, 2),
+        "paid_total": paid_total,
+        "closing_balance": closing,
+        "invoices": invoices,
+        "payments": receipts,
+        "currency": "LKR",
+    }
 
 
 # ── Invoices ──────────────────────────────────────────────────────────────────

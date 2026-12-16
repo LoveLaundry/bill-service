@@ -431,3 +431,38 @@ async def test_staff_dispute_queue_lists_and_resolves(mocked_db):
         status="OPEN", client_name=None, q=None, skip=0, limit=50, current_user=user
     )
     assert open_only["total"] == 0
+
+
+async def test_hotel_statement_balances_invoices_and_receipts(mocked_db):
+    bill = await _seed_bill(mocked_db, grand=1000.0, paid=200.0)
+    await invoices_router.create_invoice(
+        InvoiceCreate(invoice_no="INV-STMT", bill_ids=[bill]),
+        SimpleNamespace(headers={}),
+        _user(),
+    )
+    await mocked_db["payments_collection"].insert_one(
+        encrypt_dict(
+            {
+                "laundry_id": LAUNDRY,
+                "client_name_search": get_search_token(CLIENT),
+                "bill_id": bill,
+                "amount": 150.0,
+                "payment_date": datetime.now(timezone.utc),
+                "payment_method": "CASH",
+                "reference": "R-STMT",
+            },
+            ["client_name", "notes"],
+        )
+    )
+    scope = {"laundry_id": LAUNDRY, "client_name": CLIENT, "client_type": "HOTEL"}
+
+    statement = await client_portal.portal_statement(date_from=None, date_to=None, scope=scope)
+
+    assert statement["date_from"].endswith("-01")
+    assert statement["invoiced_total"] == 1000.0
+    assert statement["paid_total"] == 150.0
+    assert statement["closing_balance"] == 800.0
+    # opening + invoiced - paid = closing
+    assert statement["opening_balance"] == -50.0
+    assert [entry["invoice_no"] for entry in statement["invoices"]] == ["INV-STMT"]
+    assert [entry["amount"] for entry in statement["payments"]] == [150.0]
