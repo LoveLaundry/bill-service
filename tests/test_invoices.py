@@ -134,7 +134,7 @@ async def test_hotel_portal_sees_its_invoice_and_the_bill_tag(mocked_db):
     )
     scope = {"laundry_id": LAUNDRY, "client_name": CLIENT, "client_type": "HOTEL"}
 
-    listed = await client_portal.portal_invoices(q=None, status_filter=None, payment_status=None, skip=0, limit=50, scope=scope)
+    listed = await client_portal.portal_invoices(q=None, status_filter=None, payment_status=None, sort=None, order=None, skip=0, limit=50, scope=scope)
     assert listed["total"] == 1
     assert listed["items"][0]["invoice_no"] == "INV-PORTAL"
 

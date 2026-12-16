@@ -722,6 +722,8 @@ async def portal_invoices(
     q: str | None = Query(None, max_length=120),
     status_filter: str | None = Query(None, alias="status"),
     payment_status: str | None = Query(None),
+    sort: str | None = Query(None),
+    order: str | None = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     scope: Dict[str, str] = Security(resolve_hotel_scope),
@@ -735,7 +737,9 @@ async def portal_invoices(
         query = {**query, "invoice_no": {"$regex": q.strip(), "$options": "i"}}
     total = await invoices_collection.count_documents(query)
     items: List[dict] = []
-    async for doc in invoices_collection.find(query).sort("created_at", -1).skip(skip).limit(limit):
+    sort_field = sort if sort in {"created_at", "total_amount", "total_outstanding", "invoice_no"} else "created_at"
+    direction = 1 if (order or "").strip().lower() == "asc" else -1
+    async for doc in invoices_collection.find(query).sort([(sort_field, direction)]).skip(skip).limit(limit):
         items.append(_serialize_portal_invoice(decrypt_dict(doc, INVOICE_SENSITIVE)))
     return {"total": total, "skip": skip, "limit": limit, "items": items}
 

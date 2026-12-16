@@ -29,6 +29,7 @@ INVOICE_SENSITIVE_FIELDS = ["client_name", "notes"]
 BILL_SENSITIVE_FIELDS = ["client_name", "items", "notes"]
 
 INVOICE_STATUSES = {"ISSUED", "CANCELLED"}
+INVOICE_SORTABLE = {"created_at", "total_amount", "total_outstanding", "invoice_no"}
 
 
 def _money(value) -> float:
@@ -86,6 +87,8 @@ async def list_invoices(
     status_filter: Optional[str] = Query(None, alias="status"),
     payment_status: Optional[str] = Query(None),
     q: Optional[str] = Query(None, max_length=120),
+    sort: Optional[str] = Query(None),
+    order: Optional[str] = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     current_user: dict = Depends(require_capability("bill:read")),
@@ -103,7 +106,14 @@ async def list_invoices(
 
     total = await invoices_collection.count_documents(query)
     items = []
-    cursor = invoices_collection.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    sort_field = sort if sort in INVOICE_SORTABLE else "created_at"
+    direction = 1 if (order or "").strip().lower() == "asc" else -1
+    cursor = (
+        invoices_collection.find(query)
+        .sort([(sort_field, direction)])
+        .skip(skip)
+        .limit(limit)
+    )
     async for doc in cursor:
         items.append(_serialize(decrypt_dict(doc, INVOICE_SENSITIVE_FIELDS)))
     return {"items": items, "total": total}
