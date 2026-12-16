@@ -16,11 +16,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from ..auth_helper import require_capability
 from ..crypto_helper import decrypt_dict, encrypt_dict, get_search_token
-from ..database.main_db import bills_collection, invoices_collection
+from ..database.main_db import bills_collection, invoices_collection, payments_collection
 from ..models import InvoiceCreate, InvoiceListResponse, InvoiceModel, InvoicePaymentCreate, PaymentCreate
 from ..router_utils import log_audit, parse_object_id
 from ..services import idempotency
 from ..tenancy import resolve_laundry_id, scoped_query
+from .bills_common import PAYMENT_SENSITIVE_FIELDS
 
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
 
@@ -187,6 +188,42 @@ async def refresh_invoice_totals(
     )
     updated = await invoices_collection.find_one({"_id": oid})
     return decrypt_dict(updated or doc, INVOICE_SENSITIVE_FIELDS)
+
+
+@router.get("/{invoice_id}/payments")
+async def list_invoice_payments(
+    invoice_id: str,
+    current_user: dict = Depends(require_capability("payment:read")),
+):
+    """Receipts behind an invoice, newest first (the bills are the ledger)."""
+    laundry_id = resolve_laundry_id(current_user)
+    oid = parse_object_id(invoice_id, "Invoice ID")
+    doc = await invoices_collection.find_one(scoped_query({"_id": oid}, laundry_id))
+    if not doc:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    bill_ids = [str(value) for value in doc.get("bill_ids") or []]
+    items = []
+    if bill_ids:
+        cursor = (
+            payments_collection.find(scoped_query({"bill_id": {"$in": bill_ids}}, laundry_id))
+            .sort("payment_date", -1)
+            .limit(200)
+        )
+        async for pay in cursor:
+            clean = decrypt_dict(pay, PAYMENT_SENSITIVE_FIELDS)
+            items.append(
+                {
+                    "id": str(clean.get("_id") or ""),
+                    "bill_id": clean.get("bill_id"),
+                    "amount": _money(clean.get("amount")),
+                    "payment_date": clean.get("payment_date"),
+                    "payment_method": clean.get("payment_method"),
+                    "reference": clean.get("reference"),
+                    "status": clean.get("status"),
+                    "reversed_at": clean.get("reversed_at"),
+                }
+            )
+    return {"items": items}
 
 
 @router.post("/{invoice_id}/payments", response_model=InvoiceModel)

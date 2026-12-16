@@ -247,6 +247,10 @@ async def test_invoice_payment_marks_its_bills(mocked_db):
     stored = await mocked_db["bills_collection"].find_one({"_id": ObjectId(bill)})
     assert stored["payment_status"] == "PAID"
 
+    receipts = await invoices_router.list_invoice_payments(created["id"], _user())
+    assert len(receipts["items"]) == 2
+    assert sum(receipt["amount"] for receipt in receipts["items"]) == 1000.0
+
     with pytest.raises(HTTPException):
         await invoices_router.pay_invoice(
             created["id"],
