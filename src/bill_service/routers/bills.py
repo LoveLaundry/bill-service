@@ -569,6 +569,7 @@ async def list_bills(
     client_name: Optional[str] = Query(None),
     quotation_id: Optional[str] = Query(None),
     payment_status: Optional[str] = Query(None),
+    invoiced: Optional[bool] = Query(None, description="Only bills inside an invoice (true) or outside one (false)"),
     date_from: Optional[datetime] = Query(None),
     date_to: Optional[datetime] = Query(None),
     gate_pass_date_from: Optional[datetime] = Query(None),
@@ -590,6 +591,15 @@ async def list_bills(
             base_match["quotation_id"] = quotation_id
         if payment_status:
             base_match["payment_status"] = payment_status
+        if invoiced is True:
+            base_match = _merge_match(
+                base_match, {"invoice_id": {"$exists": True, "$nin": [None, ""]}}
+            )
+        elif invoiced is False:
+            base_match = _merge_match(
+                base_match,
+                {"$or": [{"invoice_id": {"$exists": False}}, {"invoice_id": None}, {"invoice_id": ""}]},
+            )
         if search:
             base_match.update(
                 _combine_name_filters(
@@ -666,6 +676,14 @@ async def list_bills(
 
     if payment_status:
         query["payment_status"] = payment_status
+
+    if invoiced is True:
+        query = _merge_match(query, {"invoice_id": {"$exists": True, "$nin": [None, ""]}})
+    elif invoiced is False:
+        query = _merge_match(
+            query,
+            {"$or": [{"invoice_id": {"$exists": False}}, {"invoice_id": None}, {"invoice_id": ""}]},
+        )
 
     if date_from or date_to:
         date_filter: dict = {}

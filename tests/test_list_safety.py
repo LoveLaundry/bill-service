@@ -164,8 +164,22 @@ async def test_bill_search_and_client_name_intersect(mocked_db):
     await _store_bill(mocked_db, "Hilton Colombo")
     await _store_bill(mocked_db, "Galle Face Hotel")
 
+    optional = dict(
+        quotation_id=None,
+        payment_status=None,
+        invoiced=None,
+        date_from=None,
+        date_to=None,
+        gate_pass_date_from=None,
+        gate_pass_date_to=None,
+    )
     same = await bills.list_bills(
-        "Hilton Colombo", "Hilton Colombo", None, None, None, None, None, None, 0, 20, _auth_user()
+        search="Hilton Colombo",
+        client_name="Hilton Colombo",
+        skip=0,
+        limit=20,
+        current_user=_auth_user(),
+        **optional,
     )
     assert same["total"] == 1
     assert same["items"][0]["client_name"] == "Hilton Colombo"
@@ -173,7 +187,12 @@ async def test_bill_search_and_client_name_intersect(mocked_db):
     # Different exact names intersect to nothing — the client scope is never
     # silently overridden by `search`.
     mixed = await bills.list_bills(
-        "Hilton Colombo", "Galle Face Hotel", None, None, None, None, None, None, 0, 20, _auth_user()
+        search="Hilton Colombo",
+        client_name="Galle Face Hotel",
+        skip=0,
+        limit=20,
+        current_user=_auth_user(),
+        **optional,
     )
     assert mixed["total"] == 0
     assert mixed["items"] == []
