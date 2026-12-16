@@ -17,7 +17,7 @@ from bson.errors import InvalidId
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 
 router = APIRouter(prefix="/monthly", tags=["monthly"])
@@ -213,11 +213,37 @@ async def _historical_usage(client_name: str, laundry_id: str | None = None) -> 
     return usage
 
 
+def _history_row(key: str, default_prices: Dict[str, float]) -> dict:
+    """A row for a key that exists only in movement history or saved days.
+
+    A specification the quotation does not list still belongs to the item, so
+    it is priced from the line's default instead of showing 'No price'.
+    """
+    name, spec = _split_key(key)
+    default_price = default_prices.get(_normalized_item(name, None)[0], 0.0)
+    return {
+        "item_name": name,
+        "specification": spec or "",
+        "category": None,
+        "unit_price": default_price,
+        "has_price": default_price > 0,
+    }
+
+
 async def _build_rows(
-    client_name: str, quotation_id: Optional[str], laundry_id: str | None = None
+    client_name: str,
+    quotation_id: Optional[str],
+    laundry_id: str | None = None,
+    extra_keys: Iterable[str] = (),
 ) -> List[dict]:
     """Rows = quotation line items (expanded by specification) + historical
-    extras, ordered by usage desc, priced first, then name."""
+    extras, ordered by usage desc, priced first, then name.
+
+    ``extra_keys`` are keys stored on monthly days (quantities or piece
+    counts). They get a row even when neither the quotation nor the gate-pass
+    history mentions them, so an entered bed sheet can never disappear from
+    the grid.
+    """
     quotation = await _find_quotation(quotation_id, laundry_id) if laundry_id else None
     row_map: Dict[str, dict] = {}
     # The line's base price is the default agreement price, specs or not.
@@ -254,20 +280,10 @@ async def _build_rows(
                 }
 
     usage = _align_usage_with_quotation(await _historical_usage(client_name, laundry_id), row_map)
-    for key in usage:
+    for key in [*usage, *extra_keys]:
         if key in row_map:
             continue
-        name, spec = _split_key(key)
-        # A specification the quotation does not list still belongs to the
-        # item: price it from the line's default instead of showing 'No price'.
-        default_price = default_prices.get(_normalized_item(name, None)[0], 0.0)
-        row_map[key] = {
-            "item_name": name,
-            "specification": spec or "",
-            "category": None,
-            "unit_price": default_price,
-            "has_price": default_price > 0,
-        }
+        row_map[key] = _history_row(key, default_prices)
 
     rows = [
         {
