@@ -5,7 +5,7 @@ that it shows exactly one hotel's records, that money comes from stored values
 rather than client-side addition, and that a guest of hotel A can never read a
 document of hotel B — including by guessing a record id.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from bson import ObjectId
 from unittest.mock import AsyncMock
 
@@ -209,6 +209,17 @@ async def test_summary_counts_only_this_hotel(mocked_db):
             }
         )
 
+    await mocked_db["invoices_collection"].insert_one(
+        {
+            "laundry_id": LAUNDRY,
+            "client_name_search": get_search_token(HOTEL_A),
+            "status": "ISSUED",
+            "payment_status": "ISSUED",
+            "total_amount": 900.0,
+            "created_at": datetime.now(timezone.utc) - timedelta(days=40),
+        }
+    )
+
     for entry in (
         {"hotel": HOTEL_A, "amount": 150.0},
         {"hotel": HOTEL_B, "amount": 999.0},
@@ -230,6 +241,7 @@ async def test_summary_counts_only_this_hotel(mocked_db):
     assert summary["outstanding_amount"] == 500.0
     assert summary["invoiced_this_month"] == 1200.0
     assert summary["payments_this_month"] == 150.0
+    assert summary["overdue_invoices"] == 1
     assert summary["totals_truncated"] is False
 
 

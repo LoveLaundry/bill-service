@@ -20,7 +20,7 @@ scans. Shop order writes live in ``client_shop_orders``.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Security
@@ -329,6 +329,16 @@ async def portal_summary(
     async for receipt in receipt_cursor:
         payments_this_month += _money(receipt.get("amount"))
 
+    # Unpaid invoices past the 7-day term (same rule the invoice UIs show).
+    overdue_invoices = await invoices_collection.count_documents(
+        {
+            **query,
+            "status": {"$ne": "CANCELLED"},
+            "payment_status": {"$nin": ["PAID", "CANCELLED"]},
+            "created_at": {"$lt": datetime.now(timezone.utc) - timedelta(days=7)},
+        }
+    )
+
     return {
         "hotel": scope["client_name"],
         "laundry_id": scope["laundry_id"],
@@ -337,6 +347,7 @@ async def portal_summary(
         "outstanding_amount": _money(outstanding),
         "invoiced_this_month": _money(invoiced_this_month),
         "payments_this_month": _money(payments_this_month),
+        "overdue_invoices": overdue_invoices,
         "currency": "LKR",
         # Honest about truncation instead of presenting a wrong total as exact.
         "totals_scanned": scanned,
