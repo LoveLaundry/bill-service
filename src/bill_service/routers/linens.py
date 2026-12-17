@@ -8,7 +8,7 @@ from ..auth_helper import require_capability
 from ..crypto_helper import get_search_token
 from ..database.main_db import idempotency_collection, linen_events_collection, linens_collection
 from ..live_clock import read_live_clock
-from ..models import LinenBulkCreate, LinenCreate, LinenEventListResponse, LinenListResponse, LinenStats, LinenTagGenerate, LinenUpdate
+from ..models import LinenBulkCreate, LinenCreate, LinenCustodyCounts, LinenEventListResponse, LinenListResponse, LinenStats, LinenTagGenerate, LinenUpdate
 from ..repositories.main_repository import bump_version, enqueue_delete
 from ..services import idempotency
 from ..services.tag_identity import is_valid_structured_id
@@ -419,6 +419,14 @@ async def get_linen_stats(
 
     total = sum(status_counts.values())
 
+    # The same grouping the list filter and the hotel portal use. Statuses
+    # outside it are reported as `unknown` so the breakdown sums to `total`.
+    custody_counts = {
+        group: sum(status_counts.get(status_value, 0) for status_value in values)
+        for group, values in CUSTODY_STATUSES.items()
+    }
+    custody_counts["unknown"] = total - sum(custody_counts.values())
+
     # Recently scanned (last 24h)
     yesterday = datetime.now(timezone.utc) - timedelta(hours=24)
     recently = await linens_collection.count_documents(
@@ -441,6 +449,7 @@ async def get_linen_stats(
         retired=status_counts.get("RETIRED", 0),
         total_wash_cycles=total_wash,
         recently_scanned=recently,
+        custody=LinenCustodyCounts(**custody_counts),
     )
 
 

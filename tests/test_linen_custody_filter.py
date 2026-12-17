@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from bill_service.routers import linens, linens_client, linens_common
 
-from conftest import LAUNDRY_A, tenant_user
+from conftest import LAUNDRY_A, LAUNDRY_B, tenant_user
 
 
 EXPECTED_GROUPS = {
@@ -121,6 +121,35 @@ async def test_unknown_custody_is_a_400(mocked_db):
 
     assert err.value.status_code == 400
     assert "moon" in err.value.detail
+
+
+# ── stats breakdown ─────────────────────────────────────────────────────────
+
+
+async def test_stats_break_down_custody(mocked_db):
+    statuses = await _seed_all_statuses(mocked_db)
+    await mocked_db["linens_collection"].insert_many([
+        # A status outside the grouping is still counted, as `unknown`.
+        _linen("BSG-A9999AA", "SOMETHING_ELSE"),
+        # Another tenant's linens never reach this laundry's breakdown.
+        _linen("BSG-B0001AA", "WASHING", laundry_id=LAUNDRY_B),
+        _linen("BSG-B0002AA", "AT_CLIENT", laundry_id=LAUNDRY_B),
+    ])
+
+    stats = await linens.get_linen_stats(_user())
+
+    assert stats.custody.hotel == 2
+    assert stats.custody.laundry == 7
+    assert stats.custody.exception == 2
+    assert stats.custody.retired == 1
+    assert stats.custody.unknown == 1
+    # The breakdown agrees with the tenant-scoped total the endpoint already reported.
+    assert stats.total == len(statuses) + 1
+    assert sum(stats.custody.model_dump().values()) == stats.total
+    # The existing per-status fields are untouched.
+    assert stats.in_stock == 1
+    assert stats.washing == 1
+    assert stats.retired == 1
 
 
 # ── hotel portal stays exactly as it was ─────────────────────────────────────

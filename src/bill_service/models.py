@@ -653,6 +653,20 @@ class LinenEventListResponse(BaseModel):
     total: int
 
 
+class LinenCustodyCounts(BaseModel):
+    """How many pieces each side holds, aggregated from status.
+
+    Mirrors `CUSTODY_STATUSES` in the linen router. `unknown` covers statuses
+    outside that grouping, so the five counts always add up to the stats total.
+    """
+
+    hotel: int = 0
+    laundry: int = 0
+    exception: int = 0
+    retired: int = 0
+    unknown: int = 0
+
+
 class LinenStats(BaseModel):
     total: int
     in_stock: int = 0
@@ -669,6 +683,7 @@ class LinenStats(BaseModel):
     retired: int = 0
     total_wash_cycles: int = 0
     recently_scanned: int = 0
+    custody: LinenCustodyCounts = Field(default_factory=LinenCustodyCounts)
 
 
 class LinenTransition(BaseModel):
