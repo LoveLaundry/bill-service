@@ -16,16 +16,34 @@ from typing import Optional
 from .linens_common import ACTION_STATUS_MAP, MAX_SEARCH_LENGTH, _hotel_linen_by_code, _hotel_linen_query, _linen_state_filter, _log_audit, _note_change, _search_pattern, _serialize, client_router
 
 
+# Who holds a linen, as status groups. The hotel UI offers these as one filter.
+CUSTODY_STATUSES = {
+    "hotel": ["IN_STOCK", "AT_CLIENT"],
+    "laundry": ["COLLECTED", "AT_LAUNDRY", "WASHING", "DRYING", "PRESSING", "READY", "DELIVERED"],
+    "exception": ["MISSING", "DAMAGED"],
+    "retired": ["RETIRED"],
+}
+
+
 @client_router.get("/linens")
 async def list_hotel_linens(
     search: Optional[str] = Query(None, max_length=MAX_SEARCH_LENGTH),
     status_filter: Optional[str] = Query(None, alias="status"),
+    custody_filter: Optional[str] = Query(None, alias="custody"),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=500),
     scope: dict = Depends(resolve_hotel_scope),
 ):
     query: dict = {}
-    if status_filter:
+    if custody_filter:
+        statuses = CUSTODY_STATUSES.get(custody_filter.strip().lower())
+        if not statuses:
+            raise HTTPException(status_code=400, detail=f"Unknown custody '{custody_filter}'")
+        if status_filter:
+            wanted = status_filter.strip().upper()
+            statuses = [item for item in statuses if item == wanted]
+        query["status"] = {"$in": statuses}
+    elif status_filter:
         query["status"] = status_filter.strip().upper()
     if search:
         pattern = _search_pattern(search)
