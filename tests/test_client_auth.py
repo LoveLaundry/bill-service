@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.security import HTTPAuthorizationCredentials
 
 from bill_service.auth_helper import create_access_token, get_current_client
-from bill_service.crypto_helper import get_search_token
+from bill_service.crypto_helper import encrypt_dict, get_search_token
 from bill_service.database import main_db
 from bill_service.routers import client_portal, client_shop_orders, linens
 from bill_service.services.tag_identity import structured_linen_id
@@ -72,6 +72,44 @@ async def seed_linen(*, hotel_id, hotel_code, client_name, sequence=1, status="I
         }
     )
     return linen_id
+
+
+async def seed_gate_pass(*, hotel, status="RECEIVED", number="GP-1"):
+    doc = {
+        "laundry_id": "lovelaundry",
+        "gate_pass_number": number,
+        "client_name": hotel,
+        "client_name_search": get_search_token(hotel),
+        "receiving_date": "2026-01-01T00:00:00+00:00",
+        "received_by": "Driver",
+        "status": status,
+        "items": [],
+        "notes": "",
+    }
+    result = await main_db.gatepasses_collection.insert_one(
+        encrypt_dict(doc, client_portal.GP_SENSITIVE)
+    )
+    return str(result.inserted_id)
+
+
+async def seed_delivery(*, hotel, status="DELIVERED"):
+    doc = {
+        "laundry_id": "lovelaundry",
+        "gate_pass_id": "gp-1",
+        "source_gate_pass_ids": ["gp-1"],
+        "client_name": hotel,
+        "client_name_search": get_search_token(hotel),
+        "delivery_date": "2026-01-02T00:00:00+00:00",
+        "delivered_by": "Driver",
+        "received_by": "Housekeeping",
+        "items": [],
+        "status": status,
+        "corrections": [],
+    }
+    result = await main_db.deliveries_collection.insert_one(
+        encrypt_dict(doc, client_portal.DELIVERY_SENSITIVE)
+    )
+    return str(result.inserted_id)
 
 
 async def request(method, path, token, payload=None):
@@ -320,3 +358,158 @@ async def test_hotel_portal_still_rejects_unrecognised_tag_shapes(mocked_db):
     response = await request("GET", "/client-portal/linens/NOT-A-TAG", client_token())
 
     assert response.status_code == 400
+
+
+async def test_hotel_scan_attaches_a_gate_pass_and_reads_it_back(mocked_db):
+    """Outbound scan: the collection gate pass rides on the custody event."""
+    await seed_client()
+    gate_pass_id = await seed_gate_pass(hotel="Cinnamon Grand", number="GP-100")
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "linen_out", "gate_pass_id": gate_pass_id},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["last_gate_pass_id"] == gate_pass_id
+
+    stored = await main_db.linen_events_collection.find_one({"linen_id": linen_code})
+    assert stored["gate_pass_id"] == gate_pass_id
+    assert stored["gate_pass_number"] == "GP-100"
+
+    history = await request(
+        "GET",
+        f"/client-portal/linens/{linen_code}/events",
+        client_token(),
+    )
+    assert history.status_code == 200
+    event = history.json()["items"][0]
+    assert event["gate_pass_id"] == gate_pass_id
+    assert event["gate_pass_number"] == "GP-100"
+
+
+async def test_hotel_scan_refuses_another_hotels_gate_pass(mocked_db):
+    await seed_client()
+    foreign_gate_pass = await seed_gate_pass(hotel="Galle Face Hotel", number="GF-1")
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "linen_out", "gate_pass_id": foreign_gate_pass},
+    )
+
+    assert response.status_code == 404
+    linen = await main_db.linens_collection.find_one({"linen_id": linen_code})
+    assert linen["status"] == "IN_STOCK"
+    assert (
+        await main_db.linen_events_collection.count_documents(
+            {"linen_id": linen_code}
+        )
+        == 0
+    )
+
+
+async def test_hotel_scan_refuses_a_cancelled_gate_pass(mocked_db):
+    await seed_client()
+    cancelled = await seed_gate_pass(
+        hotel="Cinnamon Grand", number="GP-CANCELLED", status="CANCELLED"
+    )
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "linen_out", "gate_pass_id": cancelled},
+    )
+
+    assert response.status_code == 400
+    linen = await main_db.linens_collection.find_one({"linen_id": linen_code})
+    assert linen["status"] == "IN_STOCK"
+
+
+async def test_hotel_scan_rejects_a_malformed_reference(mocked_db):
+    await seed_client()
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "linen_out", "gate_pass_id": "not-an-object-id"},
+    )
+
+    assert response.status_code == 400
+
+
+async def test_hotel_receipt_scan_attaches_the_delivery(mocked_db):
+    await seed_client()
+    delivery_id = await seed_delivery(hotel="Cinnamon Grand")
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+        status="DELIVERED",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "confirm_receipt", "delivery_id": delivery_id},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["last_delivery_id"] == delivery_id
+
+    history = await request(
+        "GET",
+        f"/client-portal/linens/{linen_code}/events",
+        client_token(),
+    )
+    assert history.status_code == 200
+    assert history.json()["items"][0]["delivery_id"] == delivery_id
+
+
+async def test_hotel_scan_without_references_keeps_the_plain_event(mocked_db):
+    await seed_client()
+    linen_code = await seed_linen(
+        hotel_id="hotel-a",
+        hotel_code="CG",
+        client_name="Cinnamon Grand",
+    )
+
+    response = await request(
+        "POST",
+        f"/client-portal/linens/{linen_code}/scan",
+        client_token(),
+        {"action": "linen_out"},
+    )
+
+    assert response.status_code == 200
+    assert "last_gate_pass_id" not in response.json()
+    event = await main_db.linen_events_collection.find_one({"linen_id": linen_code})
+    assert "gate_pass_id" not in event
+    assert "delivery_id" not in event
+

@@ -4,16 +4,43 @@ Split from `linens.py`; shares router(s) from
 `linens_common`.
 """
 from ..auth_helper import get_current_client
-from ..database.main_db import linen_events_collection, linens_collection
-from ..models import LinenScanAction
+from ..database.main_db import (
+    deliveries_collection,
+    gatepasses_collection,
+    linen_events_collection,
+    linens_collection,
+)
+from ..models import HotelLinenScanAction
 from ..scan_policy import assert_scan_action_allowed
 from ..services.linen_transition_policy import check_transition, load_transition_policy, violation_mode
 from ..tenancy import scoped_query
-from .client_portal import resolve_hotel_scope
+from .client_portal import _client_query, resolve_hotel_scope
+from bson import ObjectId
+from bson.errors import InvalidId
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, Query, status
 from typing import Optional
 from .linens_common import ACTION_STATUS_MAP, CUSTODY_STATUSES, MAX_SEARCH_LENGTH, _hotel_linen_by_code, _hotel_linen_query, _linen_state_filter, _log_audit, _note_change, _search_pattern, _serialize, client_router
+
+
+async def _scan_reference(collection, reference_id: str, scope: dict, label: str) -> dict:
+    """Load an operational document the scanning hotel actually owns.
+
+    The portal's own scope rule (``_client_query``) is reused so a reference
+    is accepted exactly when the hotel could see it on its list pages. A
+    foreign or unknown id is a 404, an unparseable one a 400, and a cancelled
+    document is refused: it no longer describes work in progress.
+    """
+    try:
+        oid = ObjectId(str(reference_id))
+    except (InvalidId, TypeError):
+        raise HTTPException(status_code=400, detail=f"Invalid {label} ID")
+    doc = await collection.find_one({"_id": oid, **await _client_query(scope)})
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"{label} not found")
+    if str(doc.get("status") or "").upper() == "CANCELLED":
+        raise HTTPException(status_code=400, detail=f"{label} is cancelled")
+    return doc
 
 
 @client_router.get("/linens")
@@ -91,7 +118,7 @@ async def get_hotel_linen(
 @client_router.post("/linens/{linen_code}/scan")
 async def scan_hotel_linen(
     linen_code: str,
-    payload: LinenScanAction,
+    payload: HotelLinenScanAction,
     current_user: dict = Depends(get_current_client),
 ):
     scope = resolve_hotel_scope(current_user)
@@ -100,6 +127,20 @@ async def scan_hotel_linen(
     to_status = ACTION_STATUS_MAP.get(action)
     if not to_status:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+
+    # Optional links to the operational documents behind this batch: the gate
+    # pass being sent out, or the delivery being received. Validated before
+    # anything is written so a bad reference cannot leave a half-recorded scan.
+    gate_pass = None
+    delivery = None
+    if payload.gate_pass_id:
+        gate_pass = await _scan_reference(
+            gatepasses_collection, payload.gate_pass_id, scope, "Gate pass"
+        )
+    if payload.delivery_id:
+        delivery = await _scan_reference(
+            deliveries_collection, payload.delivery_id, scope, "Delivery"
+        )
 
     policy = await load_transition_policy(
         current_user,
@@ -114,15 +155,20 @@ async def scan_hotel_linen(
     now = datetime.now(timezone.utc)
     update_filter = dict(owner_query)
     update_filter.update(_linen_state_filter(doc))
+    update_fields = {
+        "status": to_status,
+        "last_scanned_date": now,
+        "updated_at": now,
+    }
+    # Denormalised summary so the linen itself names the document it last
+    # moved against; the event journal below remains the full history.
+    if gate_pass:
+        update_fields["last_gate_pass_id"] = str(gate_pass["_id"])
+    if delivery:
+        update_fields["last_delivery_id"] = str(delivery["_id"])
     result = await linens_collection.update_one(
         update_filter,
-        {
-            "$set": {
-                "status": to_status,
-                "last_scanned_date": now,
-                "updated_at": now,
-            }
-        },
+        {"$set": update_fields},
     )
     if result.matched_count == 0:
         raise HTTPException(
@@ -149,6 +195,11 @@ async def scan_hotel_linen(
         "notes": notes,
         "timestamp": now,
     }
+    if gate_pass:
+        event["gate_pass_id"] = str(gate_pass["_id"])
+        event["gate_pass_number"] = gate_pass.get("gate_pass_number")
+    if delivery:
+        event["delivery_id"] = str(delivery["_id"])
     await linen_events_collection.insert_one(event)
     await _note_change(scope["laundry_id"], f"client_scan:{action}")
 
@@ -165,6 +216,8 @@ async def scan_hotel_linen(
             "from_status": from_status,
             "to_status": to_status,
             "notes": payload.notes,
+            "gate_pass_id": str(gate_pass["_id"]) if gate_pass else None,
+            "delivery_id": str(delivery["_id"]) if delivery else None,
         },
     )
     if not audit_written:

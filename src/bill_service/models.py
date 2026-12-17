@@ -597,6 +597,18 @@ class LinenScanAction(BaseModel):
     notes: Optional[str] = None
 
 
+class HotelLinenScanAction(LinenScanAction):
+    """Hotel portal scan, optionally attached to the operational document.
+
+    Outbound scans (sending linen to the laundry) can name the collection's
+    gate pass; inbound scans (receiving a delivery) can name the delivery.
+    Both stay optional: no reference means the plain custody event.
+    """
+
+    gate_pass_id: Optional[str] = None
+    delivery_id: Optional[str] = None
+
+
 class LinenEventModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True)
     id: PyObjectId = Field(
