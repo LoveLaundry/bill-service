@@ -106,6 +106,82 @@ async def list_hotel_linen_events(
     return {"items": items, "total": total}
 
 
+def _handoff_scope_filter(scope: dict) -> dict:
+    """Hotel identity filter for linen events.
+
+    Events record the hotel registry id when the scanning session had one.
+    Older events (and sessions for accounts not yet linked to a registry
+    entity) carry no hotel id, so they stay visible to the same side while a
+    known id still excludes every other hotel's events.
+    """
+    hotel_id = scope.get("hotel_id")
+    if hotel_id:
+        return {
+            "$or": [
+                {"hotel_id": hotel_id},
+                {"hotel_id": {"$exists": False}},
+                {"hotel_id": None},
+            ]
+        }
+    return {"$or": [{"hotel_id": {"$exists": False}}, {"hotel_id": None}]}
+
+
+def _handoff_item(event: dict) -> dict:
+    stamp = event.get("timestamp")
+    return {
+        "id": str(event.get("_id") or ""),
+        "linen_id": event.get("linen_id"),
+        "action": event.get("action"),
+        "from_status": event.get("from_status"),
+        "to_status": event.get("to_status"),
+        "timestamp": stamp.isoformat() if hasattr(stamp, "isoformat") else stamp,
+        "user": event.get("user"),
+        "actor_side": event.get("actor_side"),
+        "gate_pass_id": event.get("gate_pass_id"),
+        "gate_pass_number": event.get("gate_pass_number"),
+        "delivery_id": event.get("delivery_id"),
+    }
+
+
+@client_router.get("/linen-handoffs")
+async def list_hotel_linen_handoffs(
+    gate_pass_id: Optional[str] = Query(None),
+    delivery_id: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    scope: dict = Depends(resolve_hotel_scope),
+):
+    """Linens scanned against one gate pass or delivery, newest first.
+
+    This is the reverse of the reference stored on each scan event: from the
+    document the hotel already has open, list the tags that moved with it.
+    """
+    references = []
+    if gate_pass_id:
+        references.append({"gate_pass_id": str(gate_pass_id)})
+    if delivery_id:
+        references.append({"delivery_id": str(delivery_id)})
+    if not references:
+        raise HTTPException(
+            status_code=400,
+            detail="gate_pass_id or delivery_id is required",
+        )
+
+    query = scoped_query(
+        {"$and": [{"$or": references}, _handoff_scope_filter(scope)]},
+        scope["laundry_id"],
+    )
+    total = await linen_events_collection.count_documents(query)
+    cursor = (
+        linen_events_collection.find(query)
+        .sort("timestamp", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+    items = [_handoff_item(event) async for event in cursor]
+    return {"total": total, "skip": skip, "limit": limit, "items": items}
+
+
 @client_router.get("/linens/{linen_code}")
 async def get_hotel_linen(
     linen_code: str,

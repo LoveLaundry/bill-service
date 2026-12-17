@@ -175,6 +175,7 @@ async def ensure_indexes():
     # Transaction/entity journal indexes
     await linen_events_collection.create_index([("entity_type", 1), ("entity_id", 1), ("occurred_at", -1)])
     await linen_events_collection.create_index("gate_pass_id")
+    await linen_events_collection.create_index("delivery_id")
 
     # Returns indexes
     await returns_collection.create_index("return_id", unique=True)

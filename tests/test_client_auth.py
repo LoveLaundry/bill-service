@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 import httpx
 from fastapi import FastAPI
 from fastapi.security import HTTPAuthorizationCredentials
@@ -110,6 +112,40 @@ async def seed_delivery(*, hotel, status="DELIVERED"):
         encrypt_dict(doc, client_portal.DELIVERY_SENSITIVE)
     )
     return str(result.inserted_id)
+
+
+async def seed_linen_event(
+    *,
+    linen_id,
+    hotel_id="hotel-a",
+    gate_pass_id=None,
+    gate_pass_number=None,
+    delivery_id=None,
+    action="linen_out",
+    timestamp=None,
+):
+    event = {
+        "laundry_id": "lovelaundry",
+        "hotel_id": hotel_id,
+        "actor_side": "HOTEL",
+        "actor_id": "client-1",
+        "linen_id": linen_id,
+        "action": action,
+        "from_status": "IN_STOCK",
+        "to_status": "COLLECTED",
+        "location": None,
+        "user": "Front Desk",
+        "related_order": None,
+        "notes": None,
+        "timestamp": timestamp or datetime.now(timezone.utc),
+    }
+    if gate_pass_id is not None:
+        event["gate_pass_id"] = gate_pass_id
+    if gate_pass_number is not None:
+        event["gate_pass_number"] = gate_pass_number
+    if delivery_id is not None:
+        event["delivery_id"] = delivery_id
+    await main_db.linen_events_collection.insert_one(event)
 
 
 async def request(method, path, token, payload=None):
@@ -513,3 +549,110 @@ async def test_hotel_scan_without_references_keeps_the_plain_event(mocked_db):
     assert "gate_pass_id" not in event
     assert "delivery_id" not in event
 
+
+async def test_linen_handoffs_list_only_the_hotels_gate_pass_events(mocked_db):
+    """The reverse link: from a gate pass, see the tags scanned against it."""
+    await seed_client(hotel_id="hotel-a")
+    own_pass = await seed_gate_pass(hotel="Cinnamon Grand", number="GP-100")
+    other_pass = await seed_gate_pass(hotel="Cinnamon Grand", number="GP-200")
+    foreign_pass = await seed_gate_pass(hotel="Galle Face Hotel", number="GF-1")
+    now = datetime.now(timezone.utc)
+    await seed_linen_event(
+        linen_id="BSG-A0001XL",
+        hotel_id="hotel-a",
+        gate_pass_id=own_pass,
+        gate_pass_number="GP-100",
+        timestamp=now - timedelta(minutes=5),
+    )
+    await seed_linen_event(
+        linen_id="BSG-A0002XT",
+        hotel_id="hotel-a",
+        gate_pass_id=own_pass,
+        gate_pass_number="GP-100",
+        action="confirm_receipt",
+        timestamp=now,
+    )
+    await seed_linen_event(
+        linen_id="BSG-A0003XT",
+        hotel_id="hotel-a",
+        gate_pass_id=other_pass,
+        gate_pass_number="GP-200",
+    )
+    await seed_linen_event(
+        linen_id="BSG-B0001XL",
+        hotel_id="hotel-b",
+        gate_pass_id=foreign_pass,
+        gate_pass_number="GF-1",
+    )
+
+    response = await request(
+        "GET",
+        f"/client-portal/linen-handoffs?gate_pass_id={own_pass}",
+        client_token(),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 2
+    assert [item["linen_id"] for item in body["items"]] == [
+        "BSG-A0002XT",
+        "BSG-A0001XL",
+    ]
+    newest = body["items"][0]
+    assert newest["id"]
+    assert newest["action"] == "confirm_receipt"
+    assert newest["from_status"] == "IN_STOCK"
+    assert newest["to_status"] == "COLLECTED"
+    assert newest["gate_pass_id"] == own_pass
+    assert newest["gate_pass_number"] == "GP-100"
+    assert newest["user"] == "Front Desk"
+    assert newest["actor_side"] == "HOTEL"
+
+    # Another hotel's gate pass id never reaches the caller, even when asked for.
+    foreign = await request(
+        "GET",
+        f"/client-portal/linen-handoffs?gate_pass_id={foreign_pass}",
+        client_token(),
+    )
+    assert foreign.status_code == 200
+    assert foreign.json()["items"] == []
+
+
+async def test_linen_handoffs_filter_by_delivery(mocked_db):
+    await seed_client(hotel_id="hotel-a")
+    delivery = await seed_delivery(hotel="Cinnamon Grand")
+    other_delivery = await seed_delivery(hotel="Cinnamon Grand")
+    await seed_linen_event(
+        linen_id="BSG-A0001XL",
+        hotel_id="hotel-a",
+        delivery_id=delivery,
+        action="confirm_receipt",
+    )
+    await seed_linen_event(
+        linen_id="BSG-A0002XT",
+        hotel_id="hotel-a",
+        delivery_id=other_delivery,
+        action="confirm_receipt",
+    )
+
+    response = await request(
+        "GET",
+        f"/client-portal/linen-handoffs?delivery_id={delivery}",
+        client_token(),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert [item["delivery_id"] for item in body["items"]] == [delivery]
+    assert body["items"][0]["linen_id"] == "BSG-A0001XL"
+
+
+async def test_linen_handoffs_require_a_reference(mocked_db):
+    await seed_client()
+
+    response = await request(
+        "GET", "/client-portal/linen-handoffs", client_token()
+    )
+
+    assert response.status_code == 400
