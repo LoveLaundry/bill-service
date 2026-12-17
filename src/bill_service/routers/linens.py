@@ -17,7 +17,7 @@ from bson import ObjectId
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, Query, Request, status
 from typing import Optional
-from .linens_common import _log_audit, _next_structured_sequence, _note_change, _owned_linen, _parse_object_id, _search_pattern, _serialize, _structured_id, _structured_scope, compat_router, router
+from .linens_common import CUSTODY_STATUSES, _log_audit, _next_structured_sequence, _note_change, _owned_linen, _parse_object_id, _search_pattern, _serialize, _structured_id, _structured_scope, compat_router, router
 from . import linens_scanning as _linens_scanning
 from . import linens_client as _linens_client
 from . import linens_common as _linens_common
@@ -184,6 +184,7 @@ async def list_linens(
     search: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
+    custody_filter: Optional[str] = Query(None, alias="custody"),
     client_name: Optional[str] = Query(None),
     condition: Optional[str] = Query(None),
     sort_by: str = Query("created_at"),
@@ -203,7 +204,16 @@ async def list_linens(
         ]
     if category:
         query["category"] = category
-    if status_filter:
+    custody_value = custody_filter.strip() if isinstance(custody_filter, str) else ""
+    if custody_value:
+        statuses = CUSTODY_STATUSES.get(custody_value.lower())
+        if not statuses:
+            raise HTTPException(status_code=400, detail=f"Unknown custody '{custody_filter}'")
+        if status_filter:
+            wanted = status_filter.strip().upper()
+            statuses = [item for item in statuses if item == wanted]
+        query["status"] = {"$in": statuses}
+    elif status_filter:
         query["status"] = status_filter
     if client_name:
         query["client_name"] = {"$regex": _search_pattern(client_name), "$options": "i"}

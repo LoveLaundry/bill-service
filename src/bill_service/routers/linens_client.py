@@ -13,16 +13,7 @@ from .client_portal import resolve_hotel_scope
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, Query, status
 from typing import Optional
-from .linens_common import ACTION_STATUS_MAP, MAX_SEARCH_LENGTH, _hotel_linen_by_code, _hotel_linen_query, _linen_state_filter, _log_audit, _note_change, _search_pattern, _serialize, client_router
-
-
-# Who holds a linen, as status groups. The hotel UI offers these as one filter.
-CUSTODY_STATUSES = {
-    "hotel": ["IN_STOCK", "AT_CLIENT"],
-    "laundry": ["COLLECTED", "AT_LAUNDRY", "WASHING", "DRYING", "PRESSING", "READY", "DELIVERED"],
-    "exception": ["MISSING", "DAMAGED"],
-    "retired": ["RETIRED"],
-}
+from .linens_common import ACTION_STATUS_MAP, CUSTODY_STATUSES, MAX_SEARCH_LENGTH, _hotel_linen_by_code, _hotel_linen_query, _linen_state_filter, _log_audit, _note_change, _search_pattern, _serialize, client_router
 
 
 @client_router.get("/linens")

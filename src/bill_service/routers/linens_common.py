@@ -192,6 +192,17 @@ def _linen_state_filter(doc: dict) -> dict:
     return state_filter
 
 
+# Who holds a linen, as status groups. Both the hotel portal and the staff
+# inventory offer these as one filter, so the mapping lives here rather than in
+# either router.
+CUSTODY_STATUSES = {
+    "hotel": ["IN_STOCK", "AT_CLIENT"],
+    "laundry": ["COLLECTED", "AT_LAUNDRY", "WASHING", "DRYING", "PRESSING", "READY", "DELIVERED"],
+    "exception": ["MISSING", "DAMAGED"],
+    "retired": ["RETIRED"],
+}
+
+
 # --- Scan action contract ---
 # The single definition of what a scan action does. It used to be re-typed
 # inline inside `scan_linen` and `bulk_scan_linens`, where the two copies could
