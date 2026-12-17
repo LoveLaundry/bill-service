@@ -768,13 +768,15 @@ async def seed_shop_bill(
     paid=0.0,
     status="PENDING",
     payments=None,
+    created=None,
+    number=None,
 ):
     outstanding = round(total - paid, 2)
     doc = {
         "laundry_id": laundry,
-        "bill_number": f"SB-{shop[:3]}-{total}",
+        "bill_number": number or f"SB-{shop[:3]}-{total}",
         "client_name": shop,
-        "created_at": _now(),
+        "created_at": created or _now(),
         "grand_total": total,
         "paid_amount": paid,
         "outstanding_amount": outstanding,
@@ -883,3 +885,131 @@ async def test_shop_notifications_show_outstanding_bills(mocked_db):
     notice = result["items"][0]
     assert notice["type"] == "bill_outstanding"
     assert notice["amount"] == 800.0
+
+
+# ── shop statement ───────────────────────────────────────────────────────────
+
+def _utc(year, month, day, hour=9):
+    return datetime(year, month, day, hour, tzinfo=timezone.utc)
+
+
+def _receipt(amount, when, method="CASH", reference=None):
+    return {
+        "amount": amount,
+        "payment_method": method,
+        "payment_date": when,
+        "reference": reference,
+        "recorded_at": when,
+    }
+
+
+async def test_shop_statement_filters_the_period_and_keeps_the_identity(mocked_db):
+    # January bills.
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=1000, paid=200, number="SB-JAN-A",
+        created=_utc(2026, 1, 5),
+        payments=[_receipt(200, "2026-01-10T09:00:00+00:00", reference="R-JAN")],
+    )
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=300, number="SB-JAN-C", created=_utc(2026, 1, 20),
+    )
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=200, paid=200, number="SB-JAN-D",
+        created=_utc(2026, 1, 25),
+        payments=[_receipt(200, "2026-01-26T09:00:00+00:00", method="BANK_TRANSFER")],
+    )
+    # Opened before the window, still unpaid: it belongs in the opening balance.
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=500, paid=100, number="SB-DEC-B",
+        created=_utc(2025, 12, 20),
+        payments=[_receipt(100, "2025-12-25T09:00:00+00:00")],
+    )
+    # Neither a charge nor a receipt in the window.
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=700, status="CANCELLED", number="SB-CANCEL",
+        created=_utc(2026, 1, 15),
+    )
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=400, status="DRAFT", number="SB-DRAFT",
+        created=_utc(2026, 1, 18),
+    )
+
+    statement = await client_portal.shop_statement(
+        date_from="2026-01-01", date_to="2026-01-31",
+        scope=resolve_client_scope(shop_session()),
+    )
+
+    assert statement["shop"] == SHOP_A
+    assert statement["client_name"] == SHOP_A
+    assert statement["date_from"] == "2026-01-01"
+    assert statement["date_to"] == "2026-01-31"
+    # Created in January and not cancelled/draft: 1000 + 300 + 200.
+    assert statement["billed_total"] == 1500.0
+    # Receipts dated in January only (the December receipt is excluded).
+    assert statement["paid_total"] == 400.0
+    # Live outstanding: 800 + 300 + 0 + 400.
+    assert statement["closing_balance"] == 1500.0
+    # opening = closing - billed + paid.
+    assert statement["opening_balance"] == 400.0
+    assert (
+        round(
+            statement["opening_balance"]
+            + statement["billed_total"]
+            - statement["paid_total"],
+            2,
+        )
+        == statement["closing_balance"]
+    )
+
+    assert [bill["bill_number"] for bill in statement["bills"]] == [
+        "SB-JAN-A", "SB-JAN-C", "SB-JAN-D",
+    ]
+    assert [payment["amount"] for payment in statement["payments"]] == [200.0, 200.0]
+    assert [payment["bill_number"] for payment in statement["payments"]] == [
+        "SB-JAN-A", "SB-JAN-D",
+    ]
+    assert statement["payments"][0]["reference"] == "R-JAN"
+
+    # An empty window still agrees with itself.
+    empty = await client_portal.shop_statement(
+        date_from="2027-03-01", date_to="2027-03-31",
+        scope=resolve_client_scope(shop_session()),
+    )
+    assert empty["bills"] == [] and empty["payments"] == []
+    assert empty["billed_total"] == 0.0 and empty["paid_total"] == 0.0
+    assert empty["opening_balance"] == empty["closing_balance"] == 1500.0
+
+
+async def test_shop_statement_is_isolated_by_shop_and_laundry(mocked_db):
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, total=1000, paid=200, number="SB-A",
+        created=_utc(2026, 1, 5),
+        payments=[_receipt(200, "2026-01-10T09:00:00+00:00")],
+    )
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_B, total=2500, paid=500, number="SB-B",
+        created=_utc(2026, 1, 6),
+        payments=[_receipt(500, "2026-01-11T09:00:00+00:00")],
+    )
+    # Same shop name, different laundry: must never leak into this statement.
+    await seed_shop_bill(
+        mocked_db, shop=SHOP_A, laundry=OTHER_LAUNDRY, total=9000, number="SB-OTHER-TENANT",
+        created=_utc(2026, 1, 7),
+        payments=[_receipt(9000, "2026-01-12T09:00:00+00:00")],
+    )
+
+    statement = await client_portal.shop_statement(
+        date_from="2026-01-01", date_to="2026-01-31",
+        scope=resolve_client_scope(shop_session(SHOP_A)),
+    )
+
+    assert statement["billed_total"] == 1000.0
+    assert statement["paid_total"] == 200.0
+    assert statement["closing_balance"] == 800.0
+    assert {bill["bill_number"] for bill in statement["bills"]} == {"SB-A"}
+    assert {payment["bill_number"] for payment in statement["payments"]} == {"SB-A"}
+
+    # A hotel token cannot ask for a shop statement at all.
+    with pytest.raises(HTTPException) as excinfo:
+        client_portal.resolve_shop_scope(client_session())
+    assert excinfo.value.status_code == 403

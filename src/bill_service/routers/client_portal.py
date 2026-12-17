@@ -182,6 +182,26 @@ def _stamp(value: Any) -> Any:
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
+def _as_aware(value: Any) -> Optional[datetime]:
+    """Normalize a stored date to an aware datetime (naive means UTC).
+
+    Mongo hands datetimes back naive (UTC), while shop payment dates are ISO
+    strings written by the payment endpoints. The statement window is
+    LKT-aware, so every value is made aware before it is compared.
+    """
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return datetime.combine(value, datetime.min.time(), tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
 def _object_id(value: str) -> ObjectId:
     """Parse a document id, or 404 — an unparseable id is not a 500."""
     try:
@@ -1114,6 +1134,138 @@ async def shop_bill_detail(
         "status": clean.get("status"),
         "notes": clean.get("notes"),
         "payments": clean.get("payments") or [],
+    }
+
+
+# Money still owed on a shop bill. DRAFT is not a charge yet, and
+# PAID / CANCELLED / REFUNDED carry nothing. OVERDUE is the shop equivalent of
+# an outstanding bill and must not be dropped from the balance.
+SHOP_STATEMENT_OUTSTANDING = ("PENDING", "ISSUED", "PARTIALLY_PAID", "OVERDUE")
+
+SHOP_STATEMENT_PROJECTION = {
+    "_id": 1,
+    "bill_number": 1,
+    "grand_total": 1,
+    "paid_amount": 1,
+    "outstanding_amount": 1,
+    "payment_status": 1,
+    "status": 1,
+    "created_at": 1,
+    "delivery_date": 1,
+    "payments": 1,
+}
+
+
+@router.get("/shop/statement")
+async def shop_statement(
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    scope: Dict[str, str] = Security(resolve_shop_scope),
+) -> dict:
+    """Period statement for one shop account.
+
+    Bills raised and receipts recorded in the window, plus the live balance.
+    Shop payments are embedded in each bill's ``payments`` array (both the
+    staff and the shop payment endpoints append there through the same CAS
+    update), so the statement flattens that array instead of reading
+    ``payments_collection``, which only holds hotel receipts.
+
+    The closing balance is the shop's live outstanding balance, so the opening
+    balance is derived from it (opening + billed - paid = closing) exactly like
+    the hotel statement, rather than replayed from years of history.
+    """
+    query = await _client_query(scope)
+    start_dt, end_dt, start, end = _statement_window(date_from, date_to)
+
+    bills: List[dict] = []
+    receipt_rows: List[tuple] = []
+    billed_total = 0.0
+    paid_total = 0.0
+    closing = 0.0
+
+    # One pass over this shop's bills: the window rows, the embedded receipts
+    # and the live balance all come from the same documents.
+    async for doc in shop_bills_collection.find(
+        query, SHOP_STATEMENT_PROJECTION
+    ).sort("created_at", 1):
+        bill_id = str(doc.get("_id") or "")
+        payment_status = str(doc.get("payment_status") or "").upper()
+        grand = _money(doc.get("grand_total"))
+        paid = _money(doc.get("paid_amount"))
+
+        if payment_status in SHOP_STATEMENT_OUTSTANDING:
+            closing += grand - paid
+
+        created = _as_aware(doc.get("created_at"))
+        if (
+            created is not None
+            and start_dt <= created <= end_dt
+            and payment_status not in ("CANCELLED", "DRAFT")
+        ):
+            billed_total += grand
+            bills.append(
+                {
+                    "id": bill_id,
+                    "bill_number": doc.get("bill_number"),
+                    "created_at": _stamp(doc.get("created_at")),
+                    "delivery_date": _stamp(doc.get("delivery_date")),
+                    "grand_total": grand,
+                    "paid_amount": paid,
+                    "outstanding_amount": _money(doc.get("outstanding_amount")),
+                    "payment_status": doc.get("payment_status"),
+                    "status": doc.get("status"),
+                }
+            )
+
+        for index, entry in enumerate(doc.get("payments") or []):
+            if not isinstance(entry, dict) or entry.get("reversed_at"):
+                continue
+            when = _as_aware(entry.get("payment_date") or entry.get("recorded_at"))
+            if when is None or not (start_dt <= when <= end_dt):
+                continue
+            amount = _money(entry.get("amount"))
+            paid_total += amount
+            receipt_rows.append(
+                (
+                    when,
+                    {
+                        # Embedded entries have no id of their own; the bill id
+                        # plus the array position is stable for a receipt.
+                        "id": f"{bill_id}:{index}",
+                        "bill_id": bill_id,
+                        "bill_number": doc.get("bill_number"),
+                        "amount": amount,
+                        "payment_date": _stamp(
+                            entry.get("payment_date") or entry.get("recorded_at")
+                        ),
+                        "payment_method": entry.get("payment_method"),
+                        "reference": entry.get("reference"),
+                        "notes": entry.get("notes"),
+                        "recorded_at": _stamp(entry.get("recorded_at")),
+                        "recorded_by": entry.get("recorded_by"),
+                    },
+                )
+            )
+
+    receipt_rows.sort(key=lambda row: row[0])
+    payments = [row for _, row in receipt_rows]
+
+    closing = round(closing, 2)
+    billed_total = round(billed_total, 2)
+    paid_total = round(paid_total, 2)
+    return {
+        "client_name": scope["client_name"],
+        "shop": scope["client_name"],
+        "laundry_id": scope["laundry_id"],
+        "date_from": start.isoformat(),
+        "date_to": end.isoformat(),
+        "opening_balance": round(closing - billed_total + paid_total, 2),
+        "billed_total": billed_total,
+        "paid_total": paid_total,
+        "closing_balance": closing,
+        "bills": bills,
+        "payments": payments,
+        "currency": "LKR",
     }
 
 

@@ -161,6 +161,30 @@ async def test_shop_portal_dependency_preserves_scope_for_order_reads(mocked_db)
     assert response.json() == {"total": 0, "items": []}
 
 
+async def test_shop_statement_route_is_reachable_for_a_shop_token(mocked_db):
+    await seed_client(client_type="SHOP")
+
+    response = await request(
+        "GET",
+        "/client-portal/shop/statement",
+        client_token(client_type="SHOP", client_name="Raman Stores"),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["shop"] == "Raman Stores"
+    assert body["bills"] == [] and body["payments"] == []
+    assert body["opening_balance"] == body["closing_balance"] == 0.0
+
+
+async def test_shop_statement_route_rejects_a_hotel_token(mocked_db):
+    await seed_client()
+
+    response = await request("GET", "/client-portal/shop/statement", client_token())
+
+    assert response.status_code == 403
+
+
 async def test_client_token_remains_rejected_by_staff_linen_routes(mocked_db):
     await seed_client()
 
