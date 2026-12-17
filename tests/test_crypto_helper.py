@@ -91,3 +91,70 @@ def test_envelope_metadata_is_required_to_be_well_formed():
     with pytest.raises(ValueError) as exc:
         crypto_helper.decrypt_dict(encrypted, ["client_name"])
     assert "wrapped" in str(exc.value).lower()
+
+
+# ---------------------------------------------------------------------------
+# Pluggable cipher registry
+# ---------------------------------------------------------------------------
+
+
+def _test_encrypt(plaintext: bytes, data_key: bytes, *, rounds: int = 1) -> bytes:
+    """Test-only cipher: round count prefix + XOR with the data key."""
+    body = bytes(b ^ data_key[i % len(data_key)] for i, b in enumerate(plaintext))
+    return bytes([rounds]) + body
+
+
+def _test_decrypt(ciphertext: bytes, data_key: bytes, *, rounds: int = 1) -> bytes:
+    assert ciphertext[0] == rounds, "handler did not receive the stored rounds"
+    return bytes(
+        b ^ data_key[i % len(data_key)] for i, b in enumerate(ciphertext[1:])
+    )
+
+
+TEST_CIPHER = crypto_helper.CipherHandler(
+    name="test-xor", encrypt=_test_encrypt, decrypt=_test_decrypt
+)
+
+
+def test_default_cipher_round_trip_records_method_and_rounds(monkeypatch):
+    monkeypatch.delenv("ENCRYPTION_METHOD", raising=False)
+    monkeypatch.delenv("ENCRYPTION_ROUNDS", raising=False)
+
+    encrypted = crypto_helper.encrypt_dict({"client_name": "Alice"}, ["client_name"])
+    meta = encrypted["encryption_metadata"]
+    assert meta["method"] == crypto_helper.DEFAULT_CIPHER
+    assert meta["rounds"] == 1
+
+    decrypted = crypto_helper.decrypt_dict(encrypted, ["client_name"])
+    assert decrypted["client_name"] == "Alice"
+
+
+def test_legacy_document_without_method_still_decrypts():
+    encrypted = crypto_helper.encrypt_dict({"client_name": "Alice"}, ["client_name"])
+    encrypted["encryption_metadata"].pop("method")
+    encrypted["encryption_metadata"].pop("rounds")
+
+    decrypted = crypto_helper.decrypt_dict(encrypted, ["client_name"])
+    assert decrypted["client_name"] == "Alice"
+
+
+def test_custom_cipher_selected_by_env_round_trips(monkeypatch):
+    crypto_helper.register_cipher(TEST_CIPHER, replace=True)
+    monkeypatch.setenv("ENCRYPTION_METHOD", "test-xor")
+    monkeypatch.setenv("ENCRYPTION_ROUNDS", "3")
+
+    encrypted = crypto_helper.encrypt_dict({"client_name": "Alice"}, ["client_name"])
+    meta = encrypted["encryption_metadata"]
+    assert meta["method"] == "test-xor"
+    assert meta["rounds"] == 3
+
+    decrypted = crypto_helper.decrypt_dict(encrypted, ["client_name"])
+    assert decrypted["client_name"] == "Alice"
+
+
+def test_unknown_encryption_method_raises():
+    encrypted = crypto_helper.encrypt_dict({"client_name": "Alice"}, ["client_name"])
+    encrypted["encryption_metadata"]["method"] = "does-not-exist"
+
+    with pytest.raises(ValueError, match="Unknown encryption method"):
+        crypto_helper.decrypt_dict(encrypted, ["client_name"])

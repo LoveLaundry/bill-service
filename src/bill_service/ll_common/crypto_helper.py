@@ -19,6 +19,20 @@ Key model
 ``HMAC_KEY`` stays on the legacy derivation: ``*_search`` tokens already
 stored in the databases were computed with it, and rotating it would
 silently break exact-match lookups until every document is re-indexed.
+
+Extending ciphers
+-----------------
+``ENCRYPTION_METHOD`` selects the cipher used for new documents (default
+``aes-256-gcm``) and ``ENCRYPTION_ROUNDS`` sets its round count. Every
+document records the method in ``encryption_metadata`` and is decrypted
+with that method, so registering a cipher never breaks existing data::
+
+    register_cipher(CipherHandler(
+        name="my-cipher", encrypt=my_encrypt, decrypt=my_decrypt))
+
+Handlers take ``(data: bytes, data_key: bytes, *, rounds: int = 1)`` and
+return bytes; ``rounds`` is passed through for methods that need it. After
+registering, set ``ENCRYPTION_METHOD=my-cipher``.
 """
 
 import hashlib
@@ -26,6 +40,8 @@ import hmac
 import json
 import logging
 import os
+from dataclasses import dataclass
+from typing import Callable
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -176,6 +192,144 @@ def decrypt_field(encrypted_data: dict, dek: bytes) -> str:
         raise ValueError(f"Decryption failed ({type(e).__name__})") from e
 
 
+# ---------------------------------------------------------------------------
+# Pluggable cipher registry
+# ---------------------------------------------------------------------------
+
+#: Cipher used when ``ENCRYPTION_METHOD`` is unset and for documents written
+#: before the metadata recorded a method.
+DEFAULT_CIPHER = "aes-256-gcm"
+
+
+@dataclass(frozen=True)
+class CipherHandler:
+    """A named field cipher.
+
+    ``encrypt``/``decrypt`` receive raw bytes, the document data key and a
+    keyword-only ``rounds`` count (``ENCRYPTION_ROUNDS`` when writing, the
+    value stored on the document when reading). Methods that do not need a
+    round count simply ignore it.
+    """
+
+    name: str
+    encrypt: Callable[..., bytes]
+    decrypt: Callable[..., bytes]
+
+
+_CIPHERS: dict[str, CipherHandler] = {}
+
+
+def register_cipher(handler: CipherHandler, *, replace: bool = False) -> None:
+    """Register ``handler`` under its name; duplicates fail unless replaced."""
+    if not isinstance(handler, CipherHandler):
+        raise TypeError("handler must be a CipherHandler")
+    if handler.name in _CIPHERS and not replace:
+        raise ValueError(f"Cipher {handler.name!r} is already registered")
+    _CIPHERS[handler.name] = handler
+
+
+def available_ciphers() -> list[str]:
+    """Names of every registered cipher, sorted for stable error messages."""
+    return sorted(_CIPHERS)
+
+
+def active_cipher_name() -> str:
+    """Cipher selected for new writes (``ENCRYPTION_METHOD``)."""
+    return (os.getenv("ENCRYPTION_METHOD") or "").strip() or DEFAULT_CIPHER
+
+
+def active_cipher_rounds() -> int:
+    """Round count selected for new writes (``ENCRYPTION_ROUNDS``, >= 1)."""
+    raw = (os.getenv("ENCRYPTION_ROUNDS") or "").strip()
+    if not raw:
+        return 1
+    try:
+        rounds = int(raw)
+    except ValueError:
+        raise ValueError(f"ENCRYPTION_ROUNDS must be an integer, got {raw!r}") from None
+    if rounds < 1:
+        raise ValueError(f"ENCRYPTION_ROUNDS must be >= 1, got {rounds}")
+    return rounds
+
+
+def _resolve_cipher(name: str) -> CipherHandler:
+    try:
+        return _CIPHERS[name]
+    except KeyError:
+        available = ", ".join(available_ciphers()) or "(none)"
+        raise ValueError(
+            f"Unknown encryption method {name!r}. Available: {available}"
+        ) from None
+
+
+def _aes_gcm_encrypt(plaintext: bytes, data_key: bytes, *, rounds: int = 1) -> bytes:
+    """``aes-256-gcm`` handler: delegates to :func:`encrypt_field`.
+
+    Returns ``nonce || ciphertext``. ``rounds`` is accepted for the handler
+    contract but AES-GCM has no use for it.
+    """
+    field = encrypt_field(plaintext.decode("utf-8"), data_key)
+    return bytes.fromhex(field["nonce"]) + bytes.fromhex(field["ciphertext"])
+
+
+def _aes_gcm_decrypt(ciphertext: bytes, data_key: bytes, *, rounds: int = 1) -> bytes:
+    """``aes-256-gcm`` handler: delegates to :func:`decrypt_field`."""
+    nonce, payload = ciphertext[:12], ciphertext[12:]
+    return decrypt_field(
+        {"nonce": nonce.hex(), "ciphertext": payload.hex()}, data_key
+    ).encode("utf-8")
+
+
+_AES_GCM_HANDLER = CipherHandler(
+    name=DEFAULT_CIPHER, encrypt=_aes_gcm_encrypt, decrypt=_aes_gcm_decrypt
+)
+register_cipher(_AES_GCM_HANDLER)
+
+
+def _document_cipher(meta: dict) -> CipherHandler:
+    """Cipher recorded on a document; no method means legacy AES-GCM."""
+    return _resolve_cipher(str(meta.get("method") or DEFAULT_CIPHER))
+
+
+def _document_rounds(meta: dict) -> int:
+    """Validated round count recorded on a document (default 1)."""
+    raw = meta.get("rounds", 1)
+    try:
+        rounds = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid encryption rounds: {raw!r}") from None
+    if rounds < 1:
+        raise ValueError(f"Invalid encryption rounds: {raw!r}")
+    return rounds
+
+
+def _encrypt_value(value: str, dek: bytes, cipher: CipherHandler, rounds: int) -> dict:
+    """Encrypt one field, preserving the historical stored field shape.
+
+    The built-in AES-GCM handler returns ``nonce || ciphertext``; keeping the
+    two in separate keys exactly as older builds wrote them keeps a rolling
+    deploy readable in both directions. Other ciphers store their whole blob
+    under ``ciphertext`` (with an empty ``nonce``).
+    """
+    blob = cipher.encrypt(value.encode("utf-8"), dek, rounds=rounds)
+    if cipher is _AES_GCM_HANDLER:
+        return {"ciphertext": blob[12:].hex(), "nonce": blob[:12].hex()}
+    return {"ciphertext": blob.hex(), "nonce": ""}
+
+
+def _field_blob(field: dict) -> bytes:
+    """Reassemble a handler blob from a stored field.
+
+    Documents written before the registry carry a separate nonce; fields
+    written by non-AES ciphers store everything in ``ciphertext``.
+    """
+    ciphertext = bytes.fromhex(field["ciphertext"])
+    nonce = field.get("nonce") or ""
+    if nonce:
+        return bytes.fromhex(nonce) + ciphertext
+    return ciphertext
+
+
 def _search_token_field(key: str) -> str | None:
     return SEARCH_TOKEN_FIELDS.get(key)
 
@@ -206,8 +360,12 @@ def encrypt_dict(data: dict, sensitive_fields: list) -> dict:
     Perform envelope encryption on a flat/nested dict.
     Leaves non-sensitive fields intact, encrypts sensitive fields.
     Wraps a generated DEK using the configured KEK and appends encryption
-    metadata (version, algorithm, keyId, wrappedDek).
+    metadata (version, algorithm, keyId, wrappedDek, method, rounds).
     """
+    cipher_name = active_cipher_name()
+    cipher = _resolve_cipher(cipher_name)
+    rounds = active_cipher_rounds()
+
     dek = AESGCM.generate_key(bit_length=256)
     wrapped_dek = _wrap_dek(dek, _ENVELOPE_KEY_ID)
 
@@ -221,7 +379,7 @@ def encrypt_dict(data: dict, sensitive_fields: list) -> dict:
                 val_str = val
                 is_json = False
 
-            enc_field = encrypt_field(val_str, dek)
+            enc_field = _encrypt_value(val_str, dek, cipher, rounds)
             enc_field["is_json"] = is_json
             encrypted_data[key] = enc_field
 
@@ -236,12 +394,16 @@ def encrypt_dict(data: dict, sensitive_fields: list) -> dict:
         "algorithm": ENVELOPE_ALGORITHM,
         "keyId": _ENVELOPE_KEY_ID,
         "wrappedDek": wrapped_dek,
+        "method": cipher_name,
+        "rounds": rounds,
     }
     return encrypted_data
 
 
-def _decrypt_value(val: dict, dek: bytes) -> object:
-    dec_val_str = decrypt_field(val, dek)
+def _decrypt_value(
+    val: dict, dek: bytes, cipher: CipherHandler, rounds: int
+) -> object:
+    dec_val_str = cipher.decrypt(_field_blob(val), dek, rounds=rounds).decode("utf-8")
     if val.get("is_json"):
         return json.loads(dec_val_str)
     return dec_val_str
@@ -265,6 +427,8 @@ def decrypt_dict(encrypted_data: dict, sensitive_fields: list) -> dict:
 
     meta = encrypted_data["encryption_metadata"]
     _validate_metadata(meta)
+    cipher = _document_cipher(meta)
+    rounds = _document_rounds(meta)
     dek = _unwrap_dek(meta)
 
     decrypted_data = {}
@@ -280,7 +444,7 @@ def decrypt_dict(encrypted_data: dict, sensitive_fields: list) -> dict:
             # Checked before the search-token rule below: a sensitive field
             # whose name happens to end in "_search" holds real (encrypted)
             # data and must be decrypted, not silently dropped.
-            decrypted_data[key] = _decrypt_value(val, dek)
+            decrypted_data[key] = _decrypt_value(val, dek, cipher, rounds)
         elif key.endswith("_search"):
             # Derived search tokens never leave the service: they exist so the
             # database can match an exact value without decrypting.
@@ -303,6 +467,8 @@ def encrypt_fields_for_update(current_doc: dict, updates: dict, sensitive_fields
         return updates
 
     _validate_metadata(meta)
+    cipher = _document_cipher(meta)
+    rounds = _document_rounds(meta)
     dek = _unwrap_dek(meta)
 
     out = {}
@@ -315,7 +481,7 @@ def encrypt_fields_for_update(current_doc: dict, updates: dict, sensitive_fields
                 val_str = val
                 is_json = False
 
-            enc_field = encrypt_field(val_str, dek)
+            enc_field = _encrypt_value(val_str, dek, cipher, rounds)
             enc_field["is_json"] = is_json
             out[key] = enc_field
 
