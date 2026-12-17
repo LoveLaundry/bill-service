@@ -20,7 +20,7 @@ from bson.errors import InvalidId
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, Query, status
 from typing import Optional
-from .linens_common import ACTION_STATUS_MAP, CUSTODY_STATUSES, MAX_SEARCH_LENGTH, _hotel_linen_by_code, _hotel_linen_query, _linen_state_filter, _log_audit, _note_change, _search_pattern, _serialize, client_router
+from .linens_common import ACTION_STATUS_MAP, CUSTODY_STATUSES, MAX_SEARCH_LENGTH, _handoff_page, _handoff_references, _hotel_linen_by_code, _hotel_linen_query, _linen_state_filter, _log_audit, _note_change, _search_pattern, _serialize, client_router
 
 
 async def _scan_reference(collection, reference_id: str, scope: dict, label: str) -> dict:
@@ -156,30 +156,14 @@ async def list_hotel_linen_handoffs(
     This is the reverse of the reference stored on each scan event: from the
     document the hotel already has open, list the tags that moved with it.
     """
-    references = []
-    if gate_pass_id:
-        references.append({"gate_pass_id": str(gate_pass_id)})
-    if delivery_id:
-        references.append({"delivery_id": str(delivery_id)})
-    if not references:
-        raise HTTPException(
-            status_code=400,
-            detail="gate_pass_id or delivery_id is required",
-        )
-
-    query = scoped_query(
-        {"$and": [{"$or": references}, _handoff_scope_filter(scope)]},
+    references = _handoff_references(gate_pass_id, delivery_id)
+    return await _handoff_page(
+        references,
         scope["laundry_id"],
+        extra_filter=_handoff_scope_filter(scope),
+        skip=skip,
+        limit=limit,
     )
-    total = await linen_events_collection.count_documents(query)
-    cursor = (
-        linen_events_collection.find(query)
-        .sort("timestamp", -1)
-        .skip(skip)
-        .limit(limit)
-    )
-    items = [_handoff_item(event) async for event in cursor]
-    return {"total": total, "skip": skip, "limit": limit, "items": items}
 
 
 @client_router.get("/linens/{linen_code}")

@@ -17,7 +17,7 @@ from bson import ObjectId
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, Query, Request, status
 from typing import Optional
-from .linens_common import CUSTODY_STATUSES, _log_audit, _next_structured_sequence, _note_change, _owned_linen, _parse_object_id, _search_pattern, _serialize, _structured_id, _structured_scope, compat_router, router
+from .linens_common import CUSTODY_STATUSES, _handoff_page, _handoff_references, _log_audit, _next_structured_sequence, _note_change, _owned_linen, _parse_object_id, _search_pattern, _serialize, _structured_id, _structured_scope, compat_router, router
 from . import linens_scanning as _linens_scanning
 from . import linens_client as _linens_client
 from . import linens_common as _linens_common
@@ -174,6 +174,31 @@ async def get_live_clock(
 ):
     laundry_id = resolve_laundry_id(current_user)
     return {"clock": await read_live_clock(laundry_id)}
+
+
+# ============================================================
+#  HANDOFFS — linens scanned against a gate pass or delivery
+# ============================================================
+@router.get("/handoffs")
+async def list_linen_handoffs(
+    gate_pass_id: Optional[str] = Query(None),
+    delivery_id: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(require_capability("linen:read")),
+):
+    """Linens scanned against one gate pass or delivery, newest first.
+
+    Staff counterpart of the hotel portal's ``/client-portal/linen-handoffs``:
+    same journal rows and item shape, scoped to the caller's laundry.
+    """
+    references = _handoff_references(gate_pass_id, delivery_id)
+    return await _handoff_page(
+        references,
+        resolve_laundry_id(current_user),
+        skip=skip,
+        limit=limit,
+    )
 
 
 # ============================================================

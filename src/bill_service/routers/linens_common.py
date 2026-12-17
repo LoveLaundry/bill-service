@@ -5,7 +5,7 @@ Split from `linens.py`; feature modules import from here and
 """
 import re
 from ..crypto_helper import get_search_token
-from ..database.main_db import linen_tag_sequences_collection, linens_collection
+from ..database.main_db import linen_events_collection, linen_tag_sequences_collection, linens_collection
 from ..live_clock import bump_live_clock
 from ..models import LinenTransition, LinenTransitionGroup
 from ..scan_policy import allowed_scan_actions
@@ -190,6 +190,67 @@ def _linen_state_filter(doc: dict) -> dict:
         "updated_at": doc["updated_at"] if "updated_at" in doc else {"$exists": False},
     }
     return state_filter
+
+
+# --- Handoffs: linens scanned against a gate pass or delivery ---
+# The hotel portal and the staff linens screen show the same journal rows, so
+# the reference parsing, the item projection and the paged query live here once.
+
+def _handoff_references(gate_pass_id: Optional[str], delivery_id: Optional[str]) -> list[dict]:
+    """Reference filters for a handoff listing; at least one is required."""
+    references = []
+    if gate_pass_id:
+        references.append({"gate_pass_id": str(gate_pass_id)})
+    if delivery_id:
+        references.append({"delivery_id": str(delivery_id)})
+    if not references:
+        raise HTTPException(
+            status_code=400,
+            detail="gate_pass_id or delivery_id is required",
+        )
+    return references
+
+
+def _handoff_item(event: dict) -> dict:
+    """Compact journal row: who moved which tag, from where to where, when."""
+    stamp = event.get("timestamp")
+    return {
+        "id": str(event.get("_id") or ""),
+        "linen_id": event.get("linen_id"),
+        "action": event.get("action"),
+        "from_status": event.get("from_status"),
+        "to_status": event.get("to_status"),
+        "timestamp": stamp.isoformat() if hasattr(stamp, "isoformat") else stamp,
+        "user": event.get("user"),
+        "actor_side": event.get("actor_side"),
+        "gate_pass_id": event.get("gate_pass_id"),
+        "gate_pass_number": event.get("gate_pass_number"),
+        "delivery_id": event.get("delivery_id"),
+    }
+
+
+async def _handoff_page(
+    references: list[dict],
+    laundry_id: str,
+    *,
+    extra_filter: Optional[dict] = None,
+    skip: int = 0,
+    limit: int = 50,
+) -> dict:
+    """Newest-first page of handoff events, always bounded to one laundry."""
+    clauses = [{"$or": references}]
+    if extra_filter:
+        clauses.append(extra_filter)
+    query = scoped_query({"$and": clauses}, laundry_id)
+    total = await linen_events_collection.count_documents(query)
+    cursor = (
+        linen_events_collection.find(query)
+        .sort("timestamp", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+    items = [_handoff_item(event) async for event in cursor]
+    return {"total": total, "skip": skip, "limit": limit, "items": items}
 
 
 # Who holds a linen, as status groups. Both the hotel portal and the staff
