@@ -55,7 +55,7 @@ def _text(value: Any) -> str:
 _resolved_db_names: dict[int, tuple[str, ...]] = {}
 
 
-async def _db_names(client: Any) -> tuple[str, ...]:
+async def database_names_for_client(client: Any) -> tuple[str, ...]:
     """Every database worth searching on this client, resolved once.
 
     The configured/default names always come first; any other database on the
@@ -91,7 +91,7 @@ async def _link_states(laundry_id: str) -> dict[str, dict[str, Any]]:
     except Exception:
         return states
 
-    for db_name in await _db_names(client):
+    for db_name in await database_names_for_client(client):
         try:
             cursor = client[db_name][LINKS_COLLECTION].find({"laundry_id": lid})
             async for link in cursor:
@@ -130,7 +130,7 @@ async def active_hotel_id_for_quotation(
         return None
 
     linked = False
-    for db_name in await _db_names(client):
+    for db_name in await database_names_for_client(client):
         try:
             cursor = client[db_name][LINKS_COLLECTION].find(
                 {"quotation_id": qid, "laundry_id": lid}
@@ -154,7 +154,7 @@ async def active_hotel_id_for_quotation(
         q_oid: Any = ObjectId(qid)
     except Exception:
         q_oid = qid
-    for db_name in await _db_names(client):
+    for db_name in await database_names_for_client(client):
         try:
             quotation = await client[db_name][QUOTATIONS_COLLECTION].find_one(
                 scoped_query({"_id": q_oid}, lid),
@@ -229,7 +229,7 @@ async def linked_quotation_ids_for_hotels(
         return list(found)
 
     # A legacy hotel_id still counts only where no explicit link state exists.
-    for db_name in await _db_names(client):
+    for db_name in await database_names_for_client(client):
         try:
             cursor = client[db_name][QUOTATIONS_COLLECTION].find(
                 scoped_query({"hotel_id": {"$in": sorted(targets)}}, lid),
@@ -242,3 +242,50 @@ async def linked_quotation_ids_for_hotels(
         except Exception:
             continue
     return sorted(found)
+
+
+async def shop_quotation_documents(
+    shop_id: Any,
+    laundry_id: str,
+    client_name: Any,
+) -> list[dict[str, Any]]:
+    """Return shop quotations scoped to one laundry and shop identity.
+
+    Registry-backed shops only receive quotations stamped with their exact
+    ``shop_id``. Name-token matching is reserved for legacy shop accounts that
+    do not yet have a registry id, and only matches quotations without an id.
+    """
+    lid = _text(laundry_id)
+    if not lid:
+        return []
+
+    sid = _text(shop_id)
+    if sid:
+        identity_query = {"shop_id": sid}
+    else:
+        token = get_search_token(str(client_name or "").strip())
+        if not token:
+            return []
+        identity_query = {
+            "client_name_search": token,
+            "$or": [
+                {"shop_id": {"$exists": False}},
+                {"shop_id": None},
+            ],
+        }
+
+    query = scoped_query({"tag": "shop", **identity_query}, lid)
+    client = get_client("MAIN")
+    documents: dict[str, dict[str, Any]] = {}
+    for db_name in await database_names_for_client(client):
+        cursor = client[db_name][QUOTATIONS_COLLECTION].find(query).sort("created_at", -1)
+        async for quotation in cursor:
+            quotation_id = _text(quotation.get("_id"))
+            if quotation_id:
+                documents.setdefault(quotation_id, quotation)
+
+    return sorted(
+        documents.values(),
+        key=lambda quotation: str(quotation.get("created_at") or ""),
+        reverse=True,
+    )

@@ -9,10 +9,11 @@ from datetime import datetime, timezone
 
 import pytest
 from bson import ObjectId
+from mongomock_motor import AsyncMongoMockClient
 from starlette.requests import Request
 
-from bill_service.crypto_helper import encrypt_dict
-from bill_service.database import main_db
+from bill_service.crypto_helper import encrypt_dict, get_search_token
+from bill_service.database import connection_manager, main_db
 from bill_service.models import GatePassCreate, GatePassItem
 from bill_service.routers import client_shop_orders, gatepasses
 from bill_service.routers.client_shop_orders import (
@@ -20,10 +21,12 @@ from bill_service.routers.client_shop_orders import (
     ShopOrderCreate,
     ShopOrderLine,
     create_shop_order,
+    get_shop_quotation_catalog,
     get_shop_bill,
     get_shop_order,
     list_shop_orders,
 )
+from bill_service.services import quotation_links
 
 LAUNDRY = "lovelaundry"
 OTHER_LAUNDRY = "rivalwash"
@@ -259,3 +262,148 @@ async def test_owner_can_open_own_order(mocked_db):
     assert opened["id"] == created["id"]
     assert opened["status"] == "DRAFT"
     assert opened["pieces"] == 65
+
+
+async def test_shop_quotation_catalog_is_scoped_to_laundry_and_registry_id(monkeypatch):
+    client = AsyncMongoMockClient()
+    collection = client["quotations_db"]["quotations"]
+    quotation_ids = {
+        "mine": ObjectId(),
+        "other_shop": ObjectId(),
+        "legacy": ObjectId(),
+        "other_laundry": ObjectId(),
+    }
+
+    def quotation(quotation_id, shop_id, laundry_id=LAUNDRY):
+        return {
+            "_id": quotation_ids[quotation_id],
+            "tag": "shop",
+            "shop_id": shop_id,
+            "laundry_id": laundry_id,
+            "client_name": SHOP_A,
+            "client_name_search": get_search_token(SHOP_A),
+            "quotation_title": quotation_id,
+            "line_items": [{"item_name": "Bed sheet", "unit_price": 125}],
+        }
+
+    await collection.insert_many(
+        [
+            quotation("mine", "shop-a"),
+            quotation("other_shop", "shop-b"),
+            quotation("other_laundry", "shop-a", OTHER_LAUNDRY),
+            {
+                **quotation("legacy", None),
+                "shop_id": None,
+            },
+        ]
+    )
+    monkeypatch.setattr(quotation_links, "get_client", lambda _name: client)
+    quotation_links._resolved_db_names.clear()
+
+    found = await quotation_links.shop_quotation_documents(
+        "shop-a", LAUNDRY, SHOP_A
+    )
+    assert [str(doc["_id"]) for doc in found] == [str(quotation_ids["mine"])]
+
+    legacy = await quotation_links.shop_quotation_documents(None, LAUNDRY, SHOP_A)
+    assert {str(doc["_id"]) for doc in legacy} == {
+        str(quotation_ids["legacy"])
+    }
+
+
+async def test_shop_order_is_bound_to_its_quotation_and_catalog_items(
+    monkeypatch, mocked_db
+):
+    client = AsyncMongoMockClient()
+    quotation_id = ObjectId()
+    quotation = encrypt_dict(
+        {
+            "_id": quotation_id,
+            "tag": "shop",
+            "shop_id": "shop-a",
+            "laundry_id": LAUNDRY,
+            "client_name": SHOP_A,
+            "client_name_search": get_search_token(SHOP_A),
+            "quotation_title": "Weekly laundry",
+            "status": "draft",
+            "line_items": [
+                {
+                    "item_name": "Bed sheet",
+                    "unit_price": 125,
+                    "specifications": [
+                        {"specification": "King", "unit_price": 150}
+                    ],
+                }
+            ],
+        },
+        client_shop_orders.QUOTATION_SENSITIVE_FIELDS,
+    )
+    await client["custom_quotes"]["quotations"].insert_one(quotation)
+    monkeypatch.setattr(
+        quotation_links,
+        "get_client",
+        lambda _name: client,
+    )
+    monkeypatch.setattr(
+        connection_manager,
+        "get_client",
+        lambda _name: client,
+    )
+    quotation_links._resolved_db_names.clear()
+
+    catalog = await get_shop_quotation_catalog(
+        session=shop_session(shop_id="shop-a")
+    )
+    assert catalog["items"][0]["id"] == str(quotation_id)
+    assert catalog["items"][0]["line_items"][0]["specifications"] == [
+        {"specification": "King", "unit_price": 150.0}
+    ]
+
+    created = await create_shop_order(
+        ShopOrderCreate(
+            quotation_id=str(quotation_id),
+            items=[
+                ShopOrderLine(
+                    item_name="Bed sheet",
+                    specification="King",
+                    quantity=2,
+                    unit="pcs",
+                )
+            ],
+        ),
+        session=shop_session(shop_id="shop-a"),
+    )
+    assert created["quotation_id"] == str(quotation_id)
+    assert created["items"][0]["specification"] == "King"
+    stored = await main_db.gatepasses_collection.find_one(
+        {"_id": ObjectId(created["id"])}
+    )
+    assert stored["quotation_price_snapshot"]["prices"]["bed sheet||king"] == 150
+
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        await create_shop_order(
+            ShopOrderCreate(
+                quotation_id=str(quotation_id),
+                items=[ShopOrderLine(item_name="Unquoted item", quantity=1)],
+            ),
+            session=shop_session(shop_id="shop-a"),
+        )
+    assert caught.value.status_code == 400
+
+    with pytest.raises(HTTPException) as caught:
+        await create_shop_order(
+            ShopOrderCreate(
+                quotation_id=str(quotation_id),
+                items=[
+                    ShopOrderLine(
+                        item_name="Bed sheet",
+                        specification="Queen",
+                        quantity=1,
+                    )
+                ],
+            ),
+            session=shop_session(shop_id="shop-a"),
+        )
+    assert caught.value.status_code == 400

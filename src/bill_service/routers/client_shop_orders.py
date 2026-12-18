@@ -24,7 +24,7 @@ from ..auth_helper import get_current_client
 from ..money import money
 from ..crypto_helper import decrypt_dict
 from ..database.main_db import gatepasses_collection, payments_collection, shop_bills_collection
-from ..services import idempotency
+from ..services import idempotency, quotation_links
 from ..services.gate_pass_records import create_gate_pass_record
 from ..models import GatePassCreate, GatePassItem
 from ..tenancy import scoped_query
@@ -35,6 +35,7 @@ from .client_portal import (
     require_side,
     resolve_client_scope,
 )
+from .bills_common import QUOTATION_SENSITIVE_FIELDS
 
 router = APIRouter(prefix="/client-portal", tags=["client-portal"])
 
@@ -65,6 +66,7 @@ class ShopOrderLine(BaseModel):
 
 class ShopOrderCreate(BaseModel):
     items: List[ShopOrderLine] = Field(min_length=1)
+    quotation_id: Optional[str] = Field(default=None, max_length=64)
     notes: Optional[str] = Field(default=None, max_length=500)
     requested_by: Optional[str] = Field(default=None, max_length=80)
 
@@ -95,6 +97,7 @@ def _order_view(doc: Dict[str, Any]) -> Dict[str, Any]:
         "id": str(doc.get("_id")),
         "gate_pass_number": clean.get("gate_pass_number"),
         "status": clean.get("status"),
+        "quotation_id": clean.get("quotation_id"),
         "receiving_date": received.isoformat() if hasattr(received, "isoformat") else received,
         "notes": clean.get("notes"),
         "pieces": round(pieces, 2),
@@ -105,6 +108,7 @@ def _order_view(doc: Dict[str, Any]) -> Dict[str, Any]:
                 "quantity": item.get("client_qty"),
                 "received_qty": item.get("received_qty"),
                 "unit": item.get("unit"),
+                "specification": item.get("specification"),
             }
             for item in items
             if isinstance(item, dict)
@@ -130,6 +134,71 @@ async def create_shop_order(
     if replay is not None:
         return _order_view(replay)
 
+    quotation_id = None
+    if payload.quotation_id:
+        try:
+            quotations = await quotation_links.shop_quotation_documents(
+                scope.get("shop_id"),
+                laundry_id,
+                scope["client_name"],
+            )
+        except Exception:
+            if owns_key:
+                await idempotency.clear(request, auth_id, laundry_id, "shop_order")
+            raise
+
+        selected = next(
+            (doc for doc in quotations if str(doc.get("_id")) == payload.quotation_id),
+            None,
+        )
+        if (
+            selected is None
+            or str(selected.get("status") or "").strip().lower() == "cancelled"
+        ):
+            if owns_key:
+                await idempotency.clear(request, auth_id, laundry_id, "shop_order")
+            raise HTTPException(status_code=404, detail="Quotation not found")
+
+        try:
+            quotation = decrypt_dict(selected, QUOTATION_SENSITIVE_FIELDS)
+        except Exception:
+            if owns_key:
+                await idempotency.clear(request, auth_id, laundry_id, "shop_order")
+            raise
+        allowed_items: dict[str, set[str]] = {}
+        for item in quotation.get("line_items") or []:
+            if not isinstance(item, dict):
+                continue
+            name = " ".join(str(item.get("item_name") or "").casefold().split())
+            if not name:
+                continue
+            specifications = {
+                " ".join(
+                    str(specification.get("specification") or "").casefold().split()
+                )
+                for specification in (item.get("specifications") or [])
+                if isinstance(specification, dict)
+                and str(specification.get("specification") or "").strip()
+            }
+            allowed_items.setdefault(name, set()).update(specifications)
+
+        for line in payload.items:
+            name = " ".join(line.item_name.casefold().split())
+            specification = " ".join((line.specification or "").casefold().split())
+            permitted_specifications = allowed_items.get(name)
+            if (
+                permitted_specifications is None
+                or (permitted_specifications and specification not in permitted_specifications)
+                or (not permitted_specifications and specification)
+            ):
+                if owns_key:
+                    await idempotency.clear(request, auth_id, laundry_id, "shop_order")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Order items must match the selected quotation.",
+                )
+        quotation_id = payload.quotation_id
+
     items = [
         GatePassItem(
             item_name=line.item_name.strip(),
@@ -151,6 +220,7 @@ async def create_shop_order(
         items=items,
         notes=(payload.notes or None),
         status="DRAFT",
+        quotation_id=quotation_id,
         origin={"kind": "shop_order"},
     )
 
@@ -198,6 +268,54 @@ async def create_shop_order(
             raw = None
 
     return _order_view(raw or created)
+
+
+def _shop_quotation_view(doc: Dict[str, Any]) -> Dict[str, Any]:
+    clean = decrypt_dict(doc, QUOTATION_SENSITIVE_FIELDS)
+    return {
+        "id": str(doc.get("_id")),
+        "quotation_title": clean.get("quotation_title"),
+        "status": clean.get("status"),
+        "line_items": [
+            {
+                "item_name": item.get("item_name"),
+                "category": item.get("category"),
+                "unit_price": float(item.get("unit_price") or item.get("price") or 0),
+                "specifications": [
+                    {
+                        "specification": specification.get("specification"),
+                        "unit_price": float(
+                            specification.get("unit_price")
+                            or specification.get("price")
+                            or 0
+                        ),
+                    }
+                    for specification in (item.get("specifications") or [])
+                    if isinstance(specification, dict)
+                ],
+            }
+            for item in (clean.get("line_items") or [])
+            if isinstance(item, dict)
+        ],
+    }
+
+
+@router.get("/shop/quotation-catalog")
+async def get_shop_quotation_catalog(session: dict = Depends(resolve_shop_scope)):
+    """The authenticated shop's quotation items, never the public storefront."""
+    scope = session["client_scope"]
+    documents = await quotation_links.shop_quotation_documents(
+        scope.get("shop_id"),
+        scope["laundry_id"],
+        scope["client_name"],
+    )
+    return {
+        "items": [
+            _shop_quotation_view(doc)
+            for doc in documents
+            if str(doc.get("status") or "").strip().lower() != "cancelled"
+        ]
+    }
 
 
 @router.get("/shop/orders")

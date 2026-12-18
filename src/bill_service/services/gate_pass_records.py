@@ -46,7 +46,7 @@ async def _quotation_price_snapshot(quotation_id: Optional[str], laundry_id: str
 
     client = get_client("MAIN")
     quotation = None
-    for database_name in ("quotations_db", "quotations", "laundry_db"):
+    for database_name in await quotation_links.database_names_for_client(client):
         try:
             quotation = await client[database_name]["quotations"].find_one(
                 scoped_query({"_id": quotation_oid}, laundry_id)
