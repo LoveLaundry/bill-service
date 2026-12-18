@@ -8,9 +8,12 @@ that sequence and the isolation around it.
 from datetime import datetime, timezone
 
 import pytest
+from bson import ObjectId
+from starlette.requests import Request
 
 from bill_service.crypto_helper import encrypt_dict
 from bill_service.database import main_db
+from bill_service.models import GatePassCreate, GatePassItem
 from bill_service.routers import client_shop_orders, gatepasses
 from bill_service.routers.client_shop_orders import (
     resolve_shop_scope,
@@ -28,18 +31,21 @@ SHOP_A = "Raman Stores"
 SHOP_B = "Perera Traders"
 
 
-def shop_session(shop=SHOP_A, laundry=LAUNDRY):
+def shop_session(shop=SHOP_A, laundry=LAUNDRY, shop_id=None):
+    client_scope = {
+        "laundry_id": laundry,
+        "client_name": shop,
+        "client_type": "SHOP",
+    }
+    if shop_id:
+        client_scope["shop_id"] = shop_id
     return {
         "auth_id": "raman",
         "user_name": shop,
         "role": "SHOP_ADMIN",
         "platform_admin": False,
         "token_kind": "client",
-        "client_scope": {
-            "laundry_id": laundry,
-            "client_name": shop,
-            "client_type": "SHOP",
-        },
+        "client_scope": client_scope,
     }
 
 
@@ -70,6 +76,17 @@ def order_payload():
     )
 
 
+def order_request(idempotency_key):
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/client-portal/shop/orders",
+            "headers": [(b"x-idempotency-key", idempotency_key.encode())],
+        }
+    )
+
+
 async def test_shop_can_raise_an_order_that_starts_as_a_draft(mocked_db):
     created = await create_shop_order(order_payload(), session=shop_session())
 
@@ -82,6 +99,24 @@ async def test_shop_can_raise_an_order_that_starts_as_a_draft(mocked_db):
     doc = await main_db.gatepasses_collection.find_one({})
     assert doc["laundry_id"] == LAUNDRY
     assert doc["origin"]["kind"] == "shop_order"
+
+
+async def test_retry_with_same_idempotency_key_replays_the_existing_order(mocked_db):
+    first = await create_shop_order(
+        order_payload(),
+        session=shop_session(),
+        request=order_request("shop-order-retry-1"),
+    )
+    retry = await create_shop_order(
+        order_payload(),
+        session=shop_session(),
+        request=order_request("shop-order-retry-1"),
+    )
+
+    assert retry["id"] == first["id"]
+    assert await main_db.gatepasses_collection.count_documents(
+        {"origin.kind": "shop_order"}
+    ) == 1
 
 
 async def test_a_hotel_cannot_raise_a_shop_order(mocked_db):
@@ -119,6 +154,53 @@ async def test_one_shop_never_sees_another_shops_orders(mocked_db):
     others = await list_shop_orders(session=shop_session(SHOP_B), skip=0, limit=50)
     assert others["total"] == 1
     assert others["items"][0]["id"] != mine["items"][0]["id"]
+
+
+async def test_registry_identity_separates_same_named_shops(mocked_db):
+    session_a = shop_session(SHOP_A, shop_id="shop-a")
+    session_b = shop_session(SHOP_A, shop_id="shop-b")
+    order_a = await create_shop_order(order_payload(), session=session_a)
+    await create_shop_order(order_payload(), session=session_b)
+    stored = await main_db.gatepasses_collection.find_one(
+        {"_id": ObjectId(order_a["id"])}
+    )
+    assert stored["shop_id"] == "shop-a"
+
+    mine = await list_shop_orders(
+        session={"client_scope": resolve_shop_scope(session_a)["client_scope"]},
+        skip=0,
+        limit=50,
+    )
+    assert mine["total"] == 1
+    assert mine["items"][0]["id"] == order_a["id"]
+
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        await get_shop_order(
+            order_a["id"],
+            session={"client_scope": resolve_shop_scope(session_b)["client_scope"]},
+        )
+    assert caught.value.status_code == 404
+
+
+async def test_counter_gate_pass_cannot_assign_a_shop_registry_identity(mocked_db):
+    payload = GatePassCreate(
+        gate_pass_number="GP-UNTRUSTED-SHOP",
+        client_name=SHOP_A,
+        receiving_date=datetime.now(timezone.utc),
+        received_by="staff",
+        items=[GatePassItem(item_name="Bed sheet", client_qty=1, received_qty=0)],
+        shop_id="shop-b",
+    )
+
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        await gatepasses.create_gate_pass(payload, current_user=staff_session())
+
+    assert caught.value.status_code == 400
+    assert "assigned by the shop order workflow" in caught.value.detail
 
 
 async def test_the_same_shop_name_at_another_laundry_is_separate(mocked_db):

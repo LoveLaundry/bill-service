@@ -4,16 +4,16 @@ Split from `linens.py`; shares router(s) from
 `linens_common`.
 """
 from ..auth_helper import require_capability
-from ..database.main_db import linen_events_collection, linens_collection
+from ..database.main_db import linens_collection
 from ..models import LINEN_STATUSES, LinenScanAction, LinenTransitionList
 from ..scan_policy import assert_scan_action_allowed, require_linen_scan_access
 from ..services.linen_transition_policy import check_transition, load_transition_policy, violation_mode
 from ..services.tag_identity import is_valid_structured_id
 from ..tenancy import assert_same_laundry, owned_filter, resolve_laundry_id, scoped_query
 from datetime import datetime, timedelta, timezone
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, Request
 from typing import Optional
-from .linens_common import ACTION_STATUS_MAP, _linen_state_filter, _log_audit, _note_change, _owned_linen, _parse_object_id, _serialize, _transition_catalogue_for, compat_router, router
+from .linens_common import ACTION_STATUS_MAP, _find_scan_event, _flush_pending_scan_event, _owned_linen, _parse_object_id, _scan_request_key, _serialize, _transition_catalogue_for, _write_scan_transition, compat_router, router
 
 
 # Declared before `/{doc_id}` on purpose: a single-segment path added after it
@@ -136,11 +136,22 @@ async def scan_linen(
     doc_id: str,
     payload: LinenScanAction,
     current_user: dict = Depends(require_linen_scan_access),
+    request: Request = None,
 ):
     oid = _parse_object_id(doc_id)
     # Resolve the tenant owner first: a cross-laundry id must stay a 404
     # regardless of which side scan action the caller submitted.
     laundry_id, doc = await _owned_linen(oid, current_user)
+    actor_id = str(current_user.get("user_id") or current_user.get("auth_id") or "")
+    request_key = _scan_request_key(request)
+    if doc.get("_pending_scan_event"):
+        await _flush_pending_scan_event(oid)
+        laundry_id, doc = await _owned_linen(oid, current_user)
+    existing_event = await _find_scan_event(
+        laundry_id, doc["linen_id"], actor_id, request_key
+    )
+    if existing_event:
+        return _serialize(doc)
 
     # Side authorization and alias resolution happen before any state write:
     # a hotel/shop client cannot drive laundry stages, and `linen_out` is
@@ -183,16 +194,6 @@ async def scan_linen(
     if payload.location:
         update_fields["location"] = payload.location
 
-    update_filter = owned_filter(oid, laundry_id)
-    update_filter.update(_linen_state_filter(doc))
-    result = await linens_collection.update_one(update_filter, {"$set": update_fields})
-    if result.matched_count == 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Linen changed during this scan. Refresh its status and try again.",
-        )
-
-    # Create event record (audit trail — never overwritten)
     event_doc = {
         "laundry_id": laundry_id,
         "linen_id": doc["linen_id"],
@@ -204,20 +205,33 @@ async def scan_linen(
         "related_order": payload.related_order,
         "notes": f"{payload.notes}: {policy_warning}" if payload.notes and policy_warning else (policy_warning or payload.notes),
         "timestamp": now,
+        "actor_id": actor_id,
     }
-    await linen_events_collection.insert_one(event_doc)
-
-    await _note_change(laundry_id, f"scan:{action}")
-    audit_written = await _log_audit(
-        current_user.get("user_id", ""), f"scan:{action}", "linen", doc_id
+    written = await _write_scan_transition(
+        owned_filter(oid, laundry_id),
+        doc,
+        update_fields,
+        event_doc,
+        {
+            "user_id": actor_id,
+            "action": f"scan:{action}",
+            "entity": "linen",
+            "entity_id": doc_id,
+            "laundry_id": laundry_id,
+            "details": {
+                "linen_id": doc["linen_id"],
+                "from_status": from_status,
+                "to_status": to_status,
+                "notes": event_doc["notes"],
+            },
+        },
+        f"scan:{action}",
+        request_key,
     )
-    if not audit_written:
+    if not written:
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Linen status and scan history were saved, but the central audit "
-                "log is unavailable. Do not retry this scan."
-            ),
+            status_code=409,
+            detail="Linen changed during this scan. Refresh its status and try again.",
         )
 
     # Return updated linen
@@ -233,10 +247,11 @@ async def scan_linen_compat(
     doc_id: str,
     payload: LinenScanAction,
     current_user: dict = Depends(require_linen_scan_access),
+    request: Request = None,
 ):
     """Scanner alias of `/linens/{doc_id}/scan`; no second lifecycle writer."""
 
-    return await scan_linen(doc_id, payload, current_user)
+    return await scan_linen(doc_id, payload, current_user, request)
 
 
 # ============================================================
@@ -249,6 +264,7 @@ async def bulk_scan_linens(
     location: Optional[str] = None,
     user: Optional[str] = None,
     current_user: dict = Depends(require_linen_scan_access),
+    request: Request = None,
 ):
     # Same gate and alias resolution as the single scan: a batch must not be a
     # way around the side check.
@@ -259,11 +275,14 @@ async def bulk_scan_linens(
 
     now = datetime.now(timezone.utc)
     laundry_id = resolve_laundry_id(current_user)
+    actor_id = str(current_user.get("user_id") or current_user.get("auth_id") or "")
+    request_key = _scan_request_key(request)
     policy = await load_transition_policy(current_user)
     mode = violation_mode(policy)
     results = []
     errors = []
     warnings = []
+    clock_bumped = False
 
     for code in linen_codes:
         code = str(code or "").strip().upper()
@@ -281,6 +300,27 @@ async def bulk_scan_linens(
         )
         if not doc:
             errors.append({"linen_id": code, "error": "Not found"})
+            continue
+        if doc.get("_pending_scan_event"):
+            await _flush_pending_scan_event(doc["_id"])
+            doc = await linens_collection.find_one(
+                scoped_query({"linen_id": code}, laundry_id)
+            )
+            if not doc:
+                errors.append({"linen_id": code, "error": "Not found"})
+                continue
+        existing_event = await _find_scan_event(
+            laundry_id, code, actor_id, request_key
+        )
+        if existing_event:
+            clock_bumped = True
+            results.append(
+                {
+                    "linen_id": code,
+                    "from_status": existing_event.get("from_status"),
+                    "to_status": existing_event.get("to_status"),
+                }
+            )
             continue
 
         from_status = doc.get("status", "IN_STOCK")
@@ -305,20 +345,6 @@ async def bulk_scan_linens(
         if location:
             update_fields["location"] = location
 
-        update_filter = owned_filter(doc["_id"], laundry_id)
-        update_filter.update(_linen_state_filter(doc))
-        update_result = await linens_collection.update_one(
-            update_filter, {"$set": update_fields}
-        )
-        if update_result.matched_count == 0:
-            errors.append(
-                {
-                    "linen_id": code,
-                    "error": "Linen changed during this scan. Refresh its status and retry the item.",
-                }
-            )
-            continue
-
         event_doc = {
             "laundry_id": laundry_id,
             "linen_id": code,
@@ -330,29 +356,43 @@ async def bulk_scan_linens(
             "related_order": None,
             "notes": policy_warning,
             "timestamp": now,
+            "actor_id": actor_id,
         }
-        await linen_events_collection.insert_one(event_doc)
+        written = await _write_scan_transition(
+            owned_filter(doc["_id"], laundry_id),
+            doc,
+            update_fields,
+            event_doc,
+            {
+                "user_id": actor_id,
+                "action": f"scan:{action_lower}",
+                "entity": "linen",
+                "entity_id": str(doc["_id"]),
+                "laundry_id": laundry_id,
+                "details": {
+                    "linen_id": code,
+                    "from_status": from_status,
+                    "to_status": to_status,
+                    "notes": policy_warning,
+                    "bulk": True,
+                },
+            },
+            None if clock_bumped else f"bulk_scan:{action_lower}",
+            request_key,
+        )
+        if not written:
+            errors.append(
+                {
+                    "linen_id": code,
+                    "error": "Linen changed during this scan. Refresh its status and retry the item.",
+                }
+            )
+            continue
+        clock_bumped = True
         result_row = {"linen_id": code, "from_status": from_status, "to_status": to_status}
         if policy_warning:
             result_row["warning"] = policy_warning
         results.append(result_row)
-
-    if results:
-        await _note_change(laundry_id, f"bulk_scan:{action}")
-    audit_written = await _log_audit(
-        current_user.get("user_id", ""),
-        f"bulk_scan:{action}",
-        "linen",
-        f"count={len(results)}",
-    )
-    if not audit_written:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Some linen scans may have been saved, but the central audit log "
-                "is unavailable. Do not retry the batch; verify each linen status."
-            ),
-        )
 
     return {
         "processed": results,

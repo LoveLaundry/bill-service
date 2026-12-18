@@ -164,6 +164,7 @@ async def create_gate_pass_record(
     )
     if not hotel_id and payload.hotel_id:
         hotel_id = str(payload.hotel_id).strip().lower() or None
+    shop_id = str(payload.shop_id or "").strip().lower() or None
     doc = {
         "laundry_id": laundry_id,
         "gate_pass_number": payload.gate_pass_number,
@@ -180,6 +181,7 @@ async def create_gate_pass_record(
         "notes": payload.notes,
         "quotation_id": payload.quotation_id,
         "hotel_id": hotel_id,
+        "shop_id": shop_id,
         "quotation_price_snapshot": {
             "quotation_id": payload.quotation_id,
             "captured_at": now,

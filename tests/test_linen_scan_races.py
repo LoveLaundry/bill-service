@@ -3,11 +3,13 @@ import asyncio
 import pytest
 from bson import ObjectId
 from fastapi import HTTPException
+from pymongo.errors import PyMongoError
+from starlette.requests import Request
 
 from bill_service import router_utils
 from bill_service.database import main_db
-from bill_service.models import LinenScanAction
-from bill_service.routers import linens
+from bill_service.models import HotelLinenScanAction, LinenScanAction
+from bill_service.routers import linens, linens_client, linens_common
 from bill_service.services.tag_identity import structured_linen_id
 from conftest import LAUNDRY_A, tenant_user
 
@@ -98,6 +100,7 @@ async def test_concurrent_bulk_scans_report_one_item_conflict(mocked_db, monkeyp
 
 async def test_staff_scan_reports_audit_failure_without_retrying(mocked_db, monkeypatch):
     linen_object_id = await seed_linen()
+    original_log_audit = router_utils.log_audit
 
     async def fail_audit(*args, **kwargs):
         return False
@@ -117,4 +120,114 @@ async def test_staff_scan_reports_audit_failure_without_retrying(mocked_db, monk
     assert linen["status"] == "WASHING"
     assert await main_db.linen_events_collection.count_documents(
         {"linen_id": LINEN_CODE}
+    ) == 1
+    assert linen["_pending_scan_event"]["audit"]["action"] == "scan:start_wash"
+
+    failed_recovery = await linens_common.drain_pending_scan_events()
+    assert failed_recovery == {
+        "attempted": 1,
+        "recovered": 0,
+        "failures": 1,
+        "pending": 1,
+    }
+
+    monkeypatch.setattr(router_utils, "log_audit", original_log_audit)
+    recovery = await linens_common.drain_pending_scan_events()
+    assert recovery["recovered"] == 1
+    assert recovery["pending"] == 0
+    assert await main_db.audit_collection.count_documents(
+        {"action": "scan:start_wash", "entity_id": str(linen_object_id)}
+    ) == 1
+
+
+async def test_failed_event_write_is_recovered_from_the_linen_marker(
+    mocked_db, monkeypatch
+):
+    linen_object_id = await seed_linen()
+    collection = linens_common.linen_events_collection
+    original_update_one = collection.update_one
+
+    async def fail_event_write(*args, **kwargs):
+        raise PyMongoError("simulated journal outage")
+
+    monkeypatch.setattr(collection, "update_one", fail_event_write)
+    with pytest.raises(HTTPException) as error:
+        await linens.scan_linen(
+            str(linen_object_id),
+            LinenScanAction(action="start_wash"),
+            tenant_user("scanner", LAUNDRY_A, "STAFF"),
+        )
+
+    assert error.value.status_code == 503
+    linen = await main_db.linens_collection.find_one({"_id": linen_object_id})
+    assert linen["status"] == "WASHING"
+    assert linen["_pending_scan_event"]["event"]["to_status"] == "WASHING"
+    assert "_pending_scan_event" not in linens_common._serialize(dict(linen))
+
+    monkeypatch.setattr(collection, "update_one", original_update_one)
+    recovery = await linens_common.drain_pending_scan_events()
+
+    assert recovery == {
+        "attempted": 1,
+        "recovered": 1,
+        "failures": 0,
+        "pending": 0,
+    }
+    assert await main_db.linen_events_collection.count_documents(
+        {"linen_id": LINEN_CODE}
+    ) == 1
+    assert await main_db.audit_collection.count_documents(
+        {"action": "scan:start_wash", "entity_id": str(linen_object_id)}
+    ) == 1
+
+
+def hotel_user():
+    return {
+        "auth_id": "hotel-scan",
+        "user_id": "hotel-scan",
+        "user_name": "hotel-scan",
+        "role": "HOTEL_MANAGER",
+        "token_kind": "client",
+        "client_scope": {
+            "client_type": "HOTEL",
+            "hotel_id": "hotel-1",
+            "client_name": "Hotel One",
+            "laundry_id": LAUNDRY_A,
+        },
+    }
+
+
+async def test_hotel_scan_retry_replays_the_same_transition(mocked_db):
+    await main_db.linens_collection.insert_one(
+        {
+            "_id": ObjectId(),
+            "laundry_id": LAUNDRY_A,
+            "hotel_id": "hotel-1",
+            "linen_id": LINEN_CODE,
+            "status": "AT_CLIENT",
+        }
+    )
+    request_scope = {
+        "type": "http",
+        "method": "POST",
+        "path": f"/client-portal/linens/{LINEN_CODE}/scan",
+        "headers": [(b"x-idempotency-key", b"hotel-scan-retry-1")],
+    }
+
+    first = await linens_client.scan_hotel_linen(
+        LINEN_CODE,
+        HotelLinenScanAction(action="linen_out"),
+        current_user=hotel_user(),
+        request=Request(request_scope),
+    )
+    retry = await linens_client.scan_hotel_linen(
+        LINEN_CODE,
+        HotelLinenScanAction(action="linen_out"),
+        current_user=hotel_user(),
+        request=Request(request_scope),
+    )
+
+    assert first["status"] == retry["status"] == "COLLECTED"
+    assert await main_db.linen_events_collection.count_documents(
+        {"linen_id": LINEN_CODE, "idempotency_key": "hotel-scan-retry-1"}
     ) == 1

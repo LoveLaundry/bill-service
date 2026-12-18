@@ -52,6 +52,10 @@ Vercel Python (`vercel.json` → `api/index.py`). A `*/5 * * * *` cron hits
 `/cron/sync-drain` (protected by `CRON_SECRET`) to drain the sync queue on
 serverless where the background worker is disabled.
 
+The same protected cron call also resumes scan journal/audit writes persisted
+on linen records when a request is interrupted after the status change. Its
+response includes a `linen_scans` recovery summary.
+
 ## Docker & VPS deployment
 
 `Dockerfile`, `.dockerignore`, `docker-compose.yml` and `.env.example` are

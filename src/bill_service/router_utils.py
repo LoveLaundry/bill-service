@@ -8,6 +8,7 @@ from typing import Optional
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import HTTPException
+from pymongo.errors import DuplicateKeyError
 
 from .crypto_helper import decrypt_dict
 
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 _AUDIT_FALLBACK_MAX = 1000
 _audit_fallback: deque = deque(maxlen=_AUDIT_FALLBACK_MAX)
 _audit_fallback_lock = asyncio.Lock()
+
+
+async def _insert_audit_once(audit_collection, entry: dict) -> None:
+    """Insert an audit row, treating a repeated stable id as already written."""
+    try:
+        await audit_collection.insert_one(entry)
+    except DuplicateKeyError:
+        entry_id = entry.get("_id")
+        if entry_id is None or not await audit_collection.find_one({"_id": entry_id}):
+            raise
 
 
 def parse_object_id(value: str, label: str = "ID") -> ObjectId:
@@ -50,6 +61,7 @@ async def log_audit(
     details: Optional[dict] = None,
     audit_collection=None,
     laundry_id: Optional[str] = None,
+    audit_id: Optional[ObjectId] = None,
 ) -> bool:
     """Write an audit log entry (the single schema for this service).
 
@@ -107,8 +119,10 @@ async def log_audit(
     clean_laundry_id = str(laundry_id or "").strip()
     if clean_laundry_id:
         log_entry["laundry_id"] = clean_laundry_id
+    if audit_id is not None:
+        log_entry["_id"] = audit_id
     try:
-        await audit_collection.insert_one(log_entry)
+        await _insert_audit_once(audit_collection, log_entry)
         return True
     except Exception:
         logger.exception(
@@ -128,7 +142,7 @@ async def log_audit(
 async def _retry_audit_write(audit_collection, entry: dict) -> None:
     await asyncio.sleep(0.5)
     try:
-        await audit_collection.insert_one(entry)
+        await _insert_audit_once(audit_collection, entry)
     except Exception:
         logger.exception(
             "audit retry failed action=%s entity_type=%s entity_id=%s",
@@ -156,7 +170,7 @@ async def flush_pending_audits() -> int:
                 return written
             collection, entry = _audit_fallback.popleft()
         try:
-            await collection.insert_one(entry)
+            await _insert_audit_once(collection, entry)
             written += 1
         except Exception:
             logger.exception(

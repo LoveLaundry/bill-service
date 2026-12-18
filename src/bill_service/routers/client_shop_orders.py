@@ -28,7 +28,13 @@ from ..services import idempotency
 from ..services.gate_pass_records import create_gate_pass_record
 from ..models import GatePassCreate, GatePassItem
 from ..tenancy import scoped_query
-from .client_portal import BILL_SENSITIVE, GP_SENSITIVE, require_side, resolve_client_scope
+from .client_portal import (
+    BILL_SENSITIVE,
+    GP_SENSITIVE,
+    _client_query,
+    require_side,
+    resolve_client_scope,
+)
 
 router = APIRouter(prefix="/client-portal", tags=["client-portal"])
 
@@ -139,6 +145,7 @@ async def create_shop_order(
     order = GatePassCreate(
         gate_pass_number=_number(),
         client_name=scope["client_name"],
+        shop_id=scope.get("shop_id"),
         receiving_date=datetime.now(timezone.utc),
         received_by=(payload.requested_by or session.get("user_name") or "Shop")[:80],
         items=items,
@@ -200,13 +207,8 @@ async def list_shop_orders(
     skip: int = Query(0, ge=0),
 ):
     """This shop's orders at the currently selected laundry, newest first."""
-    from ..crypto_helper import get_search_token
-
     scope = session["client_scope"]
-    query = scoped_query(
-        {"client_name_search": get_search_token(scope["client_name"])},
-        scope["laundry_id"],
-    )
+    query = await _client_query(scope)
 
     total = await gatepasses_collection.count_documents(query)
     cursor = (
@@ -221,18 +223,14 @@ async def list_shop_orders(
 
 @router.get("/shop/orders/{order_id}")
 async def get_shop_order(order_id: str, session: dict = Depends(resolve_shop_scope)):
-    from ..crypto_helper import get_search_token
-
     scope = session["client_scope"]
     try:
         oid = ObjectId(order_id)
     except Exception:
         raise HTTPException(status_code=404, detail="Order not found")
 
-    query = scoped_query(
-        {"_id": oid, "client_name_search": get_search_token(scope["client_name"])},
-        scope["laundry_id"],
-    )
+    query = await _client_query(scope)
+    query["_id"] = oid
     doc = await gatepasses_collection.find_one(query)
     if not doc:
         # 404 rather than 403: another shop's order must not be distinguishable
@@ -244,18 +242,14 @@ async def get_shop_order(order_id: str, session: dict = Depends(resolve_shop_sco
 @router.get("/shop/bills/{bill_id}")
 async def get_shop_bill(bill_id: str, session: dict = Depends(resolve_shop_scope)):
     """One bill in full, plus its payments — the shop's own bill only."""
-    from ..crypto_helper import get_search_token
-
     scope = session["client_scope"]
     try:
         oid = ObjectId(bill_id)
     except Exception:
         raise HTTPException(status_code=404, detail="Bill not found")
 
-    query = scoped_query(
-        {"_id": oid, "client_name_search": get_search_token(scope["client_name"])},
-        scope["laundry_id"],
-    )
+    query = await _client_query(scope)
+    query["_id"] = oid
     doc = await shop_bills_collection.find_one(query)
     if not doc:
         raise HTTPException(status_code=404, detail="Bill not found")

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from ..database.main_db import sync_queue_collection
 from ..services import synchronization_service
+from .linens_common import drain_pending_scan_events
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,12 @@ async def sync_drain(authorization: str = Header(default="")):
         raise HTTPException(status_code=401, detail="Invalid cron credentials")
 
     processed = await synchronization_service.drain_due_jobs()
+    linen_scans = await drain_pending_scan_events()
     pending = await sync_queue_collection.count_documents(
         {"status": {"$in": list(_ACTIVE_STATUSES)}}
     )
-    return {"processed": processed, "pending": pending}
+    return {
+        "processed": processed,
+        "pending": pending,
+        "linen_scans": linen_scans,
+    }

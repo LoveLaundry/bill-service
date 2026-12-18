@@ -3,6 +3,7 @@
 Split from `linens.py`; feature modules import from here and
 `linens.py` re-exports attributes via ``__getattr__``.
 """
+import logging
 import re
 from ..crypto_helper import get_search_token
 from ..database.main_db import linen_events_collection, linen_tag_sequences_collection, linens_collection
@@ -13,9 +14,11 @@ from ..services.tag_identity import is_valid_structured_id, item_code, owner_cod
 from ..tenancy import assert_same_laundry, resolve_laundry_id, scoped_query
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, status
+from pymongo.errors import PyMongoError
 from typing import Optional
 
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/linens", tags=["linens"])
 
@@ -97,6 +100,7 @@ def _structured_id(category: str, item_type: str, code: str, sequence: int) -> s
 
 
 def _serialize(doc: dict) -> dict:
+    doc.pop("_pending_scan_event", None)
     doc["id"] = str(doc["_id"])
     del doc["_id"]
     return doc
@@ -170,6 +174,7 @@ async def _log_audit(
     entity_id: str,
     laundry_id: str | None = None,
     details: dict | None = None,
+    audit_id=None,
 ):
     # One writer, one schema — see router_utils.log_audit.
     from ..router_utils import log_audit as canonical_log_audit
@@ -180,6 +185,7 @@ async def _log_audit(
         entity_id,
         details=details,
         laundry_id=laundry_id,
+        audit_id=audit_id,
     )
 
 
@@ -190,6 +196,169 @@ def _linen_state_filter(doc: dict) -> dict:
         "updated_at": doc["updated_at"] if "updated_at" in doc else {"$exists": False},
     }
     return state_filter
+
+
+_PENDING_SCAN_EVENT = "_pending_scan_event"
+
+
+def _scan_request_key(request) -> str | None:
+    if request is None:
+        return None
+    key = str(request.headers.get("X-Idempotency-Key") or "").strip()
+    if len(key) > 128:
+        raise HTTPException(status_code=400, detail="Invalid X-Idempotency-Key header.")
+    return key or None
+
+
+async def _find_scan_event(
+    laundry_id: str, linen_id: str, actor_id: str, request_key: str | None
+) -> dict | None:
+    if not request_key:
+        return None
+    return await linen_events_collection.find_one(
+        {
+            "laundry_id": laundry_id,
+            "linen_id": linen_id,
+            "actor_id": actor_id,
+            "idempotency_key": request_key,
+        }
+    )
+
+
+async def _flush_pending_scan_event(linen_id) -> bool:
+    """Persist a scan event and its audit row before releasing the linen."""
+    doc = await linens_collection.find_one(
+        {"_id": linen_id, _PENDING_SCAN_EVENT: {"$exists": True}}
+    )
+    if not doc:
+        return False
+
+    pending = doc[_PENDING_SCAN_EVENT]
+    event = pending["event"]
+    try:
+        await linen_events_collection.update_one(
+            {"_id": event["_id"]},
+            {"$setOnInsert": event},
+            upsert=True,
+        )
+
+        audit = pending["audit"]
+        audit_written = await _log_audit(
+            audit["user_id"],
+            audit["action"],
+            audit["entity"],
+            audit["entity_id"],
+            audit["laundry_id"],
+            audit["details"],
+            audit_id=event["_id"],
+        )
+        if not audit_written:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Linen status was saved, but its scan audit is pending recovery. "
+                    "Do not retry this scan; recovery will resume automatically."
+                ),
+            )
+
+        if pending.get("change_reason"):
+            await _note_change(doc["laundry_id"], pending["change_reason"])
+        await linens_collection.update_one(
+            {
+                "_id": linen_id,
+                f"{_PENDING_SCAN_EVENT}.event._id": event["_id"],
+            },
+            {"$unset": {_PENDING_SCAN_EVENT: ""}},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Linen status was saved, but its scan history is pending recovery. "
+                "Do not resubmit this scan; refresh before continuing."
+            ),
+        ) from exc
+    return True
+
+
+async def _write_scan_transition(
+    owner_filter: dict,
+    doc: dict,
+    update_fields: dict,
+    event: dict,
+    audit: dict,
+    change_reason: str | None,
+    request_key: str | None = None,
+) -> bool:
+    """Save state and a recoverable event marker in one linen-document write."""
+    event["_id"] = ObjectId()
+    if request_key:
+        event["idempotency_key"] = request_key
+    update_filter = dict(owner_filter)
+    update_filter.update(_linen_state_filter(doc))
+    update_filter[_PENDING_SCAN_EVENT] = {"$exists": False}
+    pending = {
+        "event": event,
+        "audit": audit,
+        "change_reason": change_reason,
+    }
+
+    result = await linens_collection.update_one(
+        update_filter,
+        {"$set": {**update_fields, _PENDING_SCAN_EVENT: pending}},
+    )
+    if result.matched_count == 0:
+        return False
+
+    try:
+        await _flush_pending_scan_event(doc["_id"])
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Linen status was saved, but its scan history is pending recovery. "
+                "Do not resubmit this scan; refresh before continuing."
+            ),
+        ) from exc
+    return True
+
+
+async def drain_pending_scan_events(limit: int = 200) -> dict:
+    """Retry scan journal/audit writes left pending by an interrupted request."""
+    cursor = linens_collection.find(
+        {_PENDING_SCAN_EVENT: {"$exists": True}}
+    ).limit(limit)
+    attempted = 0
+    recovered = 0
+    failures = 0
+    async for doc in cursor:
+        attempted += 1
+        try:
+            if await _flush_pending_scan_event(doc["_id"]):
+                recovered += 1
+        except HTTPException as exc:
+            failures += 1
+            logger.warning(
+                "pending linen scan recovery failed for %s: %s",
+                doc.get("_id"),
+                exc.detail,
+            )
+        except PyMongoError:
+            failures += 1
+            logger.exception(
+                "pending linen scan database recovery failed for %s",
+                doc.get("_id"),
+            )
+
+    pending = await linens_collection.count_documents(
+        {_PENDING_SCAN_EVENT: {"$exists": True}}
+    )
+    return {
+        "attempted": attempted,
+        "recovered": recovered,
+        "failures": failures,
+        "pending": pending,
+    }
 
 
 # --- Handoffs: linens scanned against a gate pass or delivery ---

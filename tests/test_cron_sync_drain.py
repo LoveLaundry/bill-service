@@ -48,7 +48,16 @@ async def test_drains_queue_and_reports_pending(cron_secret, monkeypatch, mocked
 
     result = await cron.sync_drain(authorization=f"Bearer {_SECRET}")
 
-    assert result == {"processed": 3, "pending": 2}
+    assert result == {
+        "processed": 3,
+        "pending": 2,
+        "linen_scans": {
+            "attempted": 0,
+            "recovered": 0,
+            "failures": 0,
+            "pending": 0,
+        },
+    }
     assert calls == [50]
 
 

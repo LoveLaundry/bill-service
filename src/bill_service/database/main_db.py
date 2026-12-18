@@ -70,6 +70,9 @@ async def ensure_indexes():
     # Gatepasses indexes
     await gatepasses_collection.create_index("gate_pass_number", unique=True)
     await gatepasses_collection.create_index("client_name_search")
+    await gatepasses_collection.create_index(
+        [("laundry_id", 1), ("shop_id", 1), ("receiving_date", -1)],
+    )
     await gatepasses_collection.create_index("status")
     await gatepasses_collection.create_index("created_at")
     await gatepasses_collection.create_index([("receiving_date", 1), ("status", 1)])
@@ -172,6 +175,10 @@ async def ensure_indexes():
     await linen_events_collection.create_index("laundry_id")
     await linen_events_collection.create_index("timestamp")
     await linen_events_collection.create_index([("linen_id", 1), ("timestamp", -1)])
+    await linen_events_collection.create_index(
+        [("laundry_id", 1), ("linen_id", 1), ("actor_id", 1), ("idempotency_key", 1)]
+    )
+    await linens_collection.create_index("_pending_scan_event", sparse=True)
     # Transaction/entity journal indexes
     await linen_events_collection.create_index([("entity_type", 1), ("entity_id", 1), ("occurred_at", -1)])
     await linen_events_collection.create_index("gate_pass_id")

@@ -110,6 +110,12 @@ async def create_gate_pass(
     current_user: dict = Depends(require_capability("gatepass:write")),
     request: Request = None,
 ):
+    if payload.shop_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Shop identity is assigned by the shop order workflow",
+        )
+
     auth_id = current_user.get("auth_id", "system")
     laundry_id = resolve_laundry_id(current_user)
 

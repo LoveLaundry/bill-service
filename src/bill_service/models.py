@@ -50,6 +50,7 @@ class GatePassCreate(BaseModel):
     # Additive link identity. When absent it is resolved from the quotation's
     # side-car link at creation time; the original client_name is left intact.
     hotel_id: Optional[str] = None
+    shop_id: Optional[str] = None
     status: str = "RECEIVED"  # RECEIVED or DRAFT (monthly-generated passes start in DRAFT)
     origin: Optional[dict] = None  # {"kind": "monthly", "year": int, "month": int, "day": int, "quotation_id": str}
 
